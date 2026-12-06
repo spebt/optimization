@@ -1,0 +1,2 @@
+fresh_s114__mobo_0094_ap0.2326_nap211_nd1_372_nd2_960_d2_410_d3_618_t1.93_c85.0_d1_230
+# rule 3, stage 2b (9-D): highest mean CNR 4.952640 at 150 iterations over seeds 0-39 among the 24 search-best designs (RUN remeasure_stage2b_sel, jobs 252129 and 252130); the 6-D headline scored 4.947713 on the same seeds (paired difference +0.0049, 95% interval -0.0511 to +0.0609)
