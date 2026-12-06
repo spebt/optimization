@@ -63,7 +63,7 @@ sbatch --export=ALL,CODE_DIR=$CODE,CONFIG_NAME=test_000,WORK_DIR=$CODE/optimizat
 ```
 
 When it finishes, `test_run/results.csv` has one row with the metrics and `cnr_sector_mean`, the
-CNR the optimizer maximizes. The job log is in `slurm_logs/out/`.
+CNR the optimizer maximizes; for this design it is about 3.6. The job log is in `slurm_logs/out/`.
 
 ## 5. Starting designs
 
@@ -157,17 +157,17 @@ Compare `eai_check/results.csv` with the Empire AI values:
 The FWHM columns will differ: their radial projection was corrected after the campaign
 (commit 6e0c79f). FWHM is not used by the CNR search.
 
-**8b. Re-measure its CNR on held-out seeds** (about 30 minutes for 10 seeds):
+**8b. Re-measure its CNR on held-out seeds** (about 10 minutes for 10 seeds):
 
 ```bash
 cd $CODE/optimization
-sbatch --partition=general-compute --qos=general-compute --cpus-per-task=8 --mem=32G --time=02:00:00 --wrap "source ~/spebt-venv/bin/activate && cd $CODE/optimization && for s in 40 41 42 43 44 45 46 47 48 49; do python run_iter_count_pair.py --work_dir eai_check/headline --phantom_path $CODE/data/sai_10mm/hot_rods_phantom_10.0_mm_x_10.0_mm.pt --out_subdir heldout_seed\$s --seed \$s --iterations 150 --T_sec 10; done"
+sbatch --partition=general-compute --qos=general-compute --cpus-per-task=8 --mem=32G --time=02:00:00 --wrap "cd $CODE/optimization && for s in 40 41 42 43 44 45 46 47 48 49; do ~/spebt-venv/bin/python run_iter_count_pair.py --work_dir eai_check/headline --phantom_path $CODE/data/sai_10mm/hot_rods_phantom_10.0_mm_x_10.0_mm.pt --out_subdir heldout_seed\$s --seed \$s --iterations 150 --T_sec 10; done"
 ```
 
 Then average iteration 150 over the 10 seeds:
 
 ```bash
-python -c "import glob, pandas as pd; v = [pd.read_csv(f).set_index('iteration').cnr_sector_mean[150] for f in glob.glob('eai_check/headline/heldout_seed*/dense_cnr.csv')]; print(len(v), 'seeds, mean CNR', round(sum(v) / len(v), 3))"
+~/spebt-venv/bin/python -c "import glob, pandas as pd; v = [pd.read_csv(f).set_index('iteration').cnr_sector_mean[150] for f in glob.glob('eai_check/headline/heldout_seed*/dense_cnr.csv')]; print(len(v), 'seeds, mean CNR', round(sum(v) / len(v), 3))"
 ```
 
 The mean should be within about 0.07 of 4.96. On Empire AI, seed 40 alone gave 5.049.
