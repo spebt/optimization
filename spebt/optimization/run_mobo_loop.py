@@ -171,12 +171,18 @@ def check_disk_space(where="before iteration"):
     return True
 
 
+EXTRA = mobo_agent.PARAM_NAMES[6:]          # searched hardware (MOBO_EXTRA_PARAMS); empty for 6-D
+# Config-name tags for the searched hardware, so a work directory says what was built.
+EXTRA_TAG = {"ring_thickness_mm": "_t{:.2f}", "coll_inner_diam_mm": "_c{:.1f}", "d1_inner_mm": "_d1_{:.0f}"}
+
+
 def ensure_manifest_header():
     if not os.path.exists(MANIFEST_FILE):
         with open(MANIFEST_FILE, "w") as f:
             f.write("idx,config_name,aperture_diam_mm,n_apertures,"
                     "n_det_ring1,n_det_ring2,d2_inner_mm,d3_inner_mm,"
-                    "work_dir,job_id,status\n")
+                    + "".join(f"{p}," for p in EXTRA)
+                    + "work_dir,job_id,status\n")
 
 
 def get_next_manifest_index():
@@ -188,11 +194,12 @@ def get_next_manifest_index():
 
 
 def append_manifest_row(idx, config_name, diam, n_ap, n_det1, n_det2,
-                        d2_inner, d3_inner, work_dir, job_id, status="submitted"):
+                        d2_inner, d3_inner, work_dir, job_id, status="submitted", extra=()):
     with open(MANIFEST_FILE, "a") as f:
         f.write(f"{idx},{config_name},{diam:.6f},{n_ap},"
                 f"{n_det1},{n_det2},{d2_inner:.3f},{d3_inner:.3f},"
-                f"{work_dir},{job_id},{status}\n")
+                + "".join(f"{v:.4f}," for v in extra)
+                + f"{work_dir},{job_id},{status}\n")
 
 
 def patch_manifest_status(idx, job_id, status):
@@ -289,14 +296,7 @@ def assert_initial_data():
     # violate the radial clearance rule, so this pre-flight line previously
     # printed a count 4 higher than the training set and read as though those
     # designs were being used.
-    n_train = n
-    if {"d2_inner_mm", "d3_inner_mm"}.issubset(df.columns):
-        ok = df.apply(
-            lambda r: (pd.isna(r["d2_inner_mm"]) or pd.isna(r["d3_inner_mm"])
-                       or mobo_agent.is_ring_ordering_ok(r["d2_inner_mm"],
-                                                         r["d3_inner_mm"])),
-            axis=1)
-        n_train = int(ok.sum())
+    n_train = int(mobo_agent.rings_ok_rows(df).sum())
 
     console.print(f"[green]Loaded {n} designs with "
                   f"{'the objective' if len(OBJ_COLUMNS) == 1 else f'all {len(OBJ_COLUMNS)} objectives'}; "
@@ -386,25 +386,29 @@ def main():
             # 1. Ask MOBO agent for next candidate
             console.log("Calling mobo_agent.get_next_candidate()...")
             try:
-                diam, n_ap, n_det1, n_det2, d2_inner, d3_inner = get_next_candidate(RESULTS_CSV)
+                diam, n_ap, n_det1, n_det2, d2_inner, d3_inner, *extra = get_next_candidate(RESULTS_CSV)
             except Exception as e:
                 console.print(f"[bold red]MOBO Agent Failed:[/bold red] {e}")
                 break
 
             console.log(f"[cyan]Candidate:[/cyan] d={diam:.4f}mm  n={n_ap}  "
                         f"nd1={n_det1}  nd2={n_det2}  "
-                        f"d2={d2_inner:.1f}mm  d3={d3_inner:.1f}mm")
+                        f"d2={d2_inner:.1f}mm  d3={d3_inner:.1f}mm"
+                        + "".join(f"  {p}={v:.3f}" for p, v in zip(EXTRA, extra)))
+            # The pipeline's variables for the searched hardware; the rest keep its defaults.
+            extra_env = {mobo_agent.EXTRA_PARAMS[p][3]: str(v) for p, v in zip(EXTRA, extra)}
 
             # 2. Create work directory
             config_name = (f"mobo_{idx:04d}_ap{diam:.4f}_nap{n_ap}"
                            f"_nd1_{n_det1}_nd2_{n_det2}"
-                           f"_d2_{d2_inner:.0f}_d3_{d3_inner:.0f}")
+                           f"_d2_{d2_inner:.0f}_d3_{d3_inner:.0f}"
+                           + "".join(EXTRA_TAG[p].format(v) for p, v in zip(EXTRA, extra)))
             work_dir = os.path.join(RESULTS_DIR, config_name)
             os.makedirs(work_dir, exist_ok=True)
 
             # 3. Append to manifest
             append_manifest_row(idx, config_name, diam, n_ap, n_det1, n_det2,
-                                d2_inner, d3_inner, work_dir, "", "pending")
+                                d2_inner, d3_inner, work_dir, "", "pending", extra)
 
             # 4. Evaluate the design: as a child process, or as its own SLURM job
             if EXECUTOR == "local":
@@ -416,7 +420,7 @@ def main():
                     "N_DET_RING2": str(n_det2), "D2_INNER": str(d2_inner),
                     "D3_INNER": str(d3_inner), "A_MM": "0.2", "B_MM": "0.2",
                     "CODE_DIR": CODE_DIR, "RESULTS_CSV": RESULTS_CSV,
-                    "CONFIG_NAME": config_name})
+                    "CONFIG_NAME": config_name, **extra_env})
                 console.log(f"Pipeline exited {rc} after {int((time.time() - t0) / 60)} min.")
                 job_id = "local"
             else:
@@ -433,6 +437,7 @@ def main():
                     f"CODE_DIR={CODE_DIR},"
                     f"RESULTS_CSV={RESULTS_CSV},"
                     f"CONFIG_NAME={config_name}"
+                    + "".join(f",{k}={v}" for k, v in extra_env.items())
                 )
 
                 sbatch_cmd = [

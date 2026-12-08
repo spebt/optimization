@@ -53,6 +53,14 @@ N_DET_RING2="${N_DET_RING2:-720}"
 # so a run without these set behaves exactly as before.
 D2_INNER="${D2_INNER:-390.0}"
 D3_INNER="${D3_INNER:-520.0}"
+# Hardware fixed until the Nov 2026 screen; defaults are the built system's.
+N_DET_RING3="${N_DET_RING3:-960}"
+N_DET_RING4="${N_DET_RING4:-1200}"
+D1_INNER="${D1_INNER:-260.0}"
+D4_INNER="${D4_INNER:-650.0}"
+COLL_INNER_DIAM="${COLL_INNER_DIAM:-67.5}"
+APERTURE_PLACEMENT="${APERTURE_PLACEMENT:-uniform}"
+APERTURE_SEED="${APERTURE_SEED:-2025}"
 MAX_PARALLEL=16
 # Phantom + ML-EM settings for the in-loop CNR step (Section 4 below).
 # Default matches the current 3-spebt repo layout on CCR after the recovery.
@@ -71,8 +79,10 @@ echo "  n_det_ring1      = ${N_DET_RING1}"
 echo "  n_det_ring2      = ${N_DET_RING2}"
 echo "  d2_inner         = ${D2_INNER} mm"
 echo "  d3_inner         = ${D3_INNER} mm"
-echo "  scint_radial_mm  = ${SCINT_RADIAL_MM} mm (fixed)"
-echo "  ring_thickness   = ${RING_THICKNESS_MM} mm (fixed)"
+echo "  scint_radial_mm  = ${SCINT_RADIAL_MM} mm"
+echo "  ring_thickness   = ${RING_THICKNESS_MM} mm"
+echo "  rings 3, 4       = ${N_DET_RING3}, ${N_DET_RING4} crystals; d1 ${D1_INNER} mm, d4 ${D4_INNER} mm"
+echo "  collimator       = ${COLL_INNER_DIAM} mm inner, apertures ${APERTURE_PLACEMENT} (seed ${APERTURE_SEED})"
 echo "  a_mm=${A_MM}  b_mm=${B_MM}"
 echo "  work_dir = ${WORK_DIR}"
 echo "  CPUs = ${SLURM_CPUS_PER_TASK:-unset (not a SLURM job step)}"
@@ -95,6 +105,9 @@ write_zero_ji() {
     --n_det_ring2 "${N_DET_RING2}" \
     --d2_inner_mm "${D2_INNER}" \
     --d3_inner_mm "${D3_INNER}" \
+    --ring_thickness_mm "${RING_THICKNESS_MM}" \
+    --coll_inner_diam_mm "${COLL_INNER_DIAM}" \
+    --d1_inner_mm "${D1_INNER}" \
     --force_zero --reason "${reason}"
   # Also write NaN for cnr_mean so the CSV row is complete for MOBO
   python "${CODE_DIR}/optimization/compute_cnr.py" \
@@ -128,6 +141,13 @@ else
     --n_det_ring2 "${N_DET_RING2}" \
     --d2_inner "${D2_INNER}" \
     --d3_inner "${D3_INNER}" \
+    --n_det_ring3 "${N_DET_RING3}" \
+    --n_det_ring4 "${N_DET_RING4}" \
+    --d1_inner "${D1_INNER}" \
+    --d4_inner "${D4_INNER}" \
+    --coll_inner_diam "${COLL_INNER_DIAM}" \
+    --aperture_placement "${APERTURE_PLACEMENT}" \
+    --aperture_seed "${APERTURE_SEED}" \
     --output_dir "${WORK_DIR}" 2>&1 | tee "${WORK_DIR}/geometry_gen.log"; then
     # Distinguish a genuinely infeasible DESIGN from a broken TOOLCHAIN. Both
     # exit non-zero, and treating them alike is how a purged helper.py cost four
@@ -305,7 +325,10 @@ python "${CODE_DIR}/optimization/compute_metrics.py" \
   --n_det_ring1 "${N_DET_RING1}" \
   --n_det_ring2 "${N_DET_RING2}" \
   --d2_inner_mm "${D2_INNER}" \
-  --d3_inner_mm "${D3_INNER}"
+  --d3_inner_mm "${D3_INNER}" \
+  --ring_thickness_mm "${RING_THICKNESS_MM}" \
+  --coll_inner_diam_mm "${COLL_INNER_DIAM}" \
+  --d1_inner_mm "${D1_INNER}"
 
 # -------------------------------------------------------
 # Step 4: In-loop CNR — forward-project + ML-EM + CNR, append to CSV row
@@ -324,13 +347,17 @@ python "${CODE_DIR}/optimization/compute_metrics.py" \
 # them every ML-EM iteration: identical numbers, a few minutes faster, about
 # 9 GB more memory during this step. Off by default.
 # -------------------------------------------------------
-echo "[4/4] Computing in-loop CNR (${CNR_ITERATIONS} ML-EM iterations)..."
-python "${CODE_DIR}/optimization/compute_cnr.py" \
+# CNR_DRAWS > 1 averages that many noise draws (seeds s, s+1, ...; draw 0 is the
+# single-draw value, in the same cnr_inloop folder), to cut the score's noise
+# (Nov 2026 stage 2). CNR_THREADS sets this step's threads (default 2, as before).
+echo "[4/4] Computing in-loop CNR (${CNR_ITERATIONS} ML-EM iterations, ${CNR_DRAWS:-1} noise draw(s))..."
+OMP_NUM_THREADS="${CNR_THREADS:-2}" python "${CODE_DIR}/optimization/compute_cnr.py" \
   --work_dir "${WORK_DIR}" \
   --phantom_path "${PHANTOM_PATH}" \
   --out_csv "${RESULTS_CSV}" \
   --config_name "${CONFIG_NAME}" \
   --iterations "${CNR_ITERATIONS}" \
+  --n_draws "${CNR_DRAWS:-1}" \
   --seed_from_config ${CNR_CACHE_PPDFS:+--cache_ppdfs}
 
 echo "=================================================="

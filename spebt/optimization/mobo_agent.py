@@ -24,7 +24,8 @@ MOBO_OBJECTIVES names a single objective. MOBO_CONSTRAINTS adds outcome bounds
 (see _select_constraints).
 
 Design vector: (aperture_diam_mm, n_apertures, n_det_ring1, n_det_ring2,
-                d2_inner_mm, d3_inner_mm)
+                d2_inner_mm, d3_inner_mm), plus any of EXTRA_PARAMS named in
+                MOBO_EXTRA_PARAMS (Nov 2026 stage 2), in that order
 
 Usage:
   python mobo_agent.py --results_csv results/results_summary.csv
@@ -121,11 +122,46 @@ if _ring2_max:
                          f"and at most {BOUNDS_MAX[3]:.0f}, got {_ring2_max}\n")
     BOUNDS_MAX[3] = _v
 
+# Hardware the Nov 2026 screen showed to move CNR (one at a time, 20 noise draws, around
+# two designs; optimization_progress/stage1_screen): collimator thickness and diameter and
+# ring 1's diameter. Each built value sat at a sharp one-at-a-time optimum, so any gain has
+# to come from moving them together with the six. MOBO_EXTRA_PARAMS appends any of them to
+# the design vector, e.g. MOBO_EXTRA_PARAMS=ring_thickness_mm,coll_inner_diam_mm,d1_inner_mm
+# Unset keeps the built values and the exact 6-D vector, bounds and proposals.
+# name: (low, high, built value, run_sai_pipeline.sh variable); bounds = the screen's range.
+EXTRA_PARAMS = {
+    "ring_thickness_mm": (1.5, 4.0, 2.5, "RING_THICKNESS_MM"),
+    "coll_inner_diam_mm": (55.0, 85.0, 67.5, "COLL_INNER_DIAM"),
+    "d1_inner_mm": (230.0, 330.0, 260.0, "D1_INNER"),
+}
+_extra = [s.strip() for s in os.environ.get("MOBO_EXTRA_PARAMS", "").split(",") if s.strip()]
+if any(s not in EXTRA_PARAMS for s in _extra) or len(set(_extra)) != len(_extra):
+    raise SystemExit(f"\nMOBO_EXTRA_PARAMS must name distinct parameters from {list(EXTRA_PARAMS)}, "
+                     f"got {_extra}\n")
+for _p in _extra:
+    PARAM_NAMES.append(_p)
+    BOUNDS_MIN.append(EXTRA_PARAMS[_p][0])
+    BOUNDS_MAX.append(EXTRA_PARAMS[_p][1])
+DIM = len(PARAM_NAMES)
+
+
+def hardware(x):
+    """{name: value} of EXTRA_PARAMS for design vector x (a sequence, or a tensor with designs
+    along its last axis): the searched ones read from x, the others at their built value."""
+    return {p: ((x[..., PARAM_NAMES.index(p)] if torch.is_tensor(x) else x[PARAM_NAMES.index(p)])
+                if p in PARAM_NAMES else v[2]) for p, v in EXTRA_PARAMS.items()}
+
+
 # --- Feasibility constraints ---
 # 1) Aperture overlap: aperture_diam < circumference / n_apertures
 HR_R_CENTER = 67.5 / 2.0 + 2.5 / 2.0  # 35.0 mm
 HR_CIRCUMFERENCE = 2.0 * math.pi * HR_R_CENTER  # ~219.9 mm
 SAFETY_MARGIN = 0.95
+# ... and centres at least 0.8 mm apart, which the geometry generator asserts (a crash, not a
+# rejection). Never binding at the built collimator (270 apertures are 0.81 mm apart), but a
+# 55 mm collimator holds only ~221. The generator measures the spacing in float32 against a
+# 1e-6 tolerance, so the optimizer keeps 1 um clear of the limit.
+MIN_APERTURE_SPACING_MM = 0.8 + 1e-3
 
 # 2) Detector ring ordering: D1 < D2 < D3 < D4 with a minimum radial gap.
 # RY (Jul 2026): 10 mm is reasonable given mechanical mounting and cooling.
@@ -158,9 +194,22 @@ N_DET_RING3 = 960
 N_DET_RING4 = 1200
 
 
-def is_feasible(diam, n_ap):
-    """Check if aperture config fits on the HR ring without overlap."""
-    return diam < SAFETY_MARGIN * HR_CIRCUMFERENCE / n_ap
+def _aperture_radius(coll_inner_diam_mm, ring_thickness_mm):
+    """Radius of the aperture centres (mid-thickness of the collimator)."""
+    return coll_inner_diam_mm / 2.0 + ring_thickness_mm / 2.0
+
+
+def is_feasible(diam, n_ap, coll_inner_diam_mm=67.5, ring_thickness_mm=2.5):
+    """Check the apertures fit on the HR ring: no overlap, centres MIN_APERTURE_SPACING_MM apart."""
+    r = _aperture_radius(coll_inner_diam_mm, ring_thickness_mm)
+    return (diam < SAFETY_MARGIN * (2.0 * math.pi * r) / n_ap
+            and 2.0 * r * math.sin(math.pi / n_ap) >= MIN_APERTURE_SPACING_MM)
+
+
+def max_apertures(coll_inner_diam_mm=67.5, ring_thickness_mm=2.5):
+    """Most apertures whose centres stay MIN_APERTURE_SPACING_MM apart."""
+    r = _aperture_radius(coll_inner_diam_mm, ring_thickness_mm)
+    return int(math.pi / math.asin(MIN_APERTURE_SPACING_MM / (2.0 * r)))
 
 
 def _ring_radial_span(inner_diam_mm):
@@ -169,7 +218,7 @@ def _ring_radial_span(inner_diam_mm):
     return r_in, r_in + SCINT_RADIAL_MM
 
 
-def is_ring_ordering_ok(d2_inner, d3_inner):
+def is_ring_ordering_ok(d2_inner, d3_inner, d1_inner=D1_INNER_MM):
     """Check the rings are ordered with MIN_RING_GAP_MM of RADIAL clearance.
 
     This compares radial spans, not inner diameters. The earlier version tested
@@ -183,7 +232,7 @@ def is_ring_ordering_ok(d2_inner, d3_inner):
     inner surface of the next one out, which is the gap an engineer would need
     for mounting and cooling.
     """
-    r1_out = _ring_radial_span(D1_INNER_MM)[1]
+    r1_out = _ring_radial_span(d1_inner)[1]
     r2_in, r2_out = _ring_radial_span(d2_inner)
     r3_in, r3_out = _ring_radial_span(d3_inner)
     r4_in = _ring_radial_span(D4_INNER_MM)[0]
@@ -200,16 +249,17 @@ def max_crystals_on_ring(inner_diam_mm):
     return 4.0 * math.pi * r_center / CELL_SPAN_MM
 
 
-def is_ring_packing_ok(n_det1, n_det2, d2_inner, d3_inner):
+def is_ring_packing_ok(n_det1, n_det2, d2_inner, d3_inner, d1_inner=D1_INNER_MM):
     """Check every ring's crystals fit at its diameter.
 
-    Ring 1 is fixed at 260 mm, which caps n_det_ring1 at ~663 -- the reason the
-    existing bound is 660. Ring 4 is fixed in both diameter and count. Only
-    ring 2 (both variable) and ring 3 (fixed count, variable diameter) can be
-    driven infeasible by the D2/D3 expansion.
+    Ring 1 at its built 260 mm caps n_det_ring1 at ~663 -- the reason the
+    existing bound is 660; a searched d1_inner_mm of 230 caps it at ~588. Ring 4
+    is fixed in both diameter and count. Ring 2 (both variable) and ring 3
+    (fixed count, variable diameter) can be driven infeasible by the D2/D3
+    expansion.
     """
     return (
-        n_det1 < max_crystals_on_ring(D1_INNER_MM)
+        n_det1 < max_crystals_on_ring(d1_inner)
         and n_det2 < max_crystals_on_ring(d2_inner)
         and N_DET_RING3 < max_crystals_on_ring(d3_inner)
         and N_DET_RING4 < max_crystals_on_ring(D4_INNER_MM)
@@ -238,13 +288,25 @@ def report_out_of_bounds(train_x) -> int:
     return n_bad
 
 
-def is_feasible_full(diam, n_ap, n_det1, n_det2, d2_inner, d3_inner):
-    """All design constraints together."""
+def is_feasible_full(diam, n_ap, n_det1, n_det2, d2_inner, d3_inner, *extra):
+    """All design constraints together; extra = the searched EXTRA_PARAMS, in PARAM_NAMES order."""
+    hw = hardware((diam, n_ap, n_det1, n_det2, d2_inner, d3_inner, *extra))
     return (
-        is_feasible(diam, n_ap)
-        and is_ring_ordering_ok(d2_inner, d3_inner)
-        and is_ring_packing_ok(n_det1, n_det2, d2_inner, d3_inner)
+        is_feasible(diam, n_ap, hw["coll_inner_diam_mm"], hw["ring_thickness_mm"])
+        and is_ring_ordering_ok(d2_inner, d3_inner, hw["d1_inner_mm"])
+        and is_ring_packing_ok(n_det1, n_det2, d2_inner, d3_inner, hw["d1_inner_mm"])
     )
+
+
+def rings_ok_rows(df):
+    """Boolean Series: does each archive row's ring layout satisfy the clearance rule?
+    Rows without d2/d3 pass; a missing d1_inner_mm means the built 260 mm."""
+    if not {"d2_inner_mm", "d3_inner_mm"}.issubset(df.columns):
+        return pd.Series(True, index=df.index)
+    d1 = df["d1_inner_mm"].fillna(D1_INNER_MM) if "d1_inner_mm" in df.columns \
+        else pd.Series(D1_INNER_MM, index=df.index)
+    return pd.Series([pd.isna(a) or pd.isna(b) or is_ring_ordering_ok(a, b, c)
+                      for a, b, c in zip(df["d2_inner_mm"], df["d3_inner_mm"], d1)], index=df.index)
 
 
 # --- Objective columns (as they appear in the CSV) ---
@@ -500,12 +562,12 @@ def get_next_candidate(results_csv: str):
     # space, which makes their PPDFs wrong rather than merely unattractive.
     # Filtering here rather than editing the CSV keeps the record intact and
     # covers any future bounds change automatically.
+    missing_p = [p for p in PARAM_NAMES if p not in df.columns]
+    if missing_p:
+        raise SystemExit(f"\n{results_csv} has no column(s) {missing_p}: MOBO_EXTRA_PARAMS names "
+                         f"hardware this archive does not record\n")
     if {"d2_inner_mm", "d3_inner_mm"}.issubset(df.columns):
-        geom_ok = df.apply(
-            lambda r: (pd.isna(r["d2_inner_mm"]) or pd.isna(r["d3_inner_mm"])
-                       or is_ring_ordering_ok(r["d2_inner_mm"], r["d3_inner_mm"])),
-            axis=1,
-        )
+        geom_ok = rings_ok_rows(df)
         n_bad_geom = int((~geom_ok).sum())
         if n_bad_geom:
             logger.warning(f"Excluding {n_bad_geom} rows whose rings violate the "
@@ -737,41 +799,39 @@ def get_next_candidate(results_csv: str):
     # Feasibility constraint in normalized space:
     # aperture_diam < 0.95 * circumference / n_apertures
     # Physical: diam * n_ap < 0.95 * circumference = threshold
-    diam_min, diam_range = BOUNDS_MIN[0], BOUNDS_MAX[0] - BOUNDS_MIN[0]
-    nap_min, nap_range = BOUNDS_MIN[1], BOUNDS_MAX[1] - BOUNDS_MIN[1]
-    nd2_min, nd2_range = BOUNDS_MIN[3], BOUNDS_MAX[3] - BOUNDS_MIN[3]
-    d2_min, d2_range = BOUNDS_MIN[4], BOUNDS_MAX[4] - BOUNDS_MIN[4]
-    d3_min, d3_range = BOUNDS_MIN[5], BOUNDS_MAX[5] - BOUNDS_MIN[5]
-    threshold = SAFETY_MARGIN * HR_CIRCUMFERENCE
+    lo_t, range_t = bounds[0], bounds[1] - bounds[0]
 
     def is_feasible_norm(x_norm):
         """Check feasibility in normalized [0,1] space. x_norm shape: (..., DIM)
 
         Three constraints:
-          1. apertures must not overlap on the HR ring
+          1. apertures must not overlap on the HR ring, and sit 0.8 mm apart
           2. the detector rings must stay ordered with the minimum radial gap
-          3. ring 2's crystals must fit at its proposed diameter
+          3. the crystals of rings 1 to 3 must fit at their diameters
 
-        The bounds already guarantee d2 >= D1 + gap, d3 <= D4 - gap, and that
-        ring 3's fixed 960 crystals fit (d3 >= 385), so only the middle ordering
-        inequality and ring 2's packing need checking here.
+        With the 6-D vector the bounds alone guarantee d2 >= D1 + gap,
+        d3 <= D4 - gap, the aperture spacing, and that rings 1 and 3 pack
+        (n_det_ring1 <= 660, d3 >= 385), so those checks pass everywhere and
+        the mask is the old one; collimator and ring 1 sizes make them bind.
         """
-        diam = diam_min + x_norm[..., 0] * diam_range
-        n_ap = nap_min + x_norm[..., 1] * nap_range
-        aperture_ok = diam * n_ap < threshold
+        x = lo_t + x_norm * range_t
+        hw = hardware(x)
+        diam, n_ap, n_det1, n_det2, d2, d3 = (x[..., i] for i in range(6))
+        r_ap = _aperture_radius(hw["coll_inner_diam_mm"], hw["ring_thickness_mm"])
+        aperture_ok = ((diam * n_ap < SAFETY_MARGIN * (2.0 * math.pi * r_ap))
+                       & (2.0 * r_ap * torch.sin(math.pi / n_ap) >= MIN_APERTURE_SPACING_MM))
 
-        d2 = d2_min + x_norm[..., 4] * d2_range
-        d3 = d3_min + x_norm[..., 5] * d3_range
-        # Separation of inner diameters, which must cover ring 2's 6 mm depth
+        # Separation of inner diameters, which must cover a ring's 6 mm depth
         # plus the clearance. Comparing d3 - d2 against MIN_RING_GAP_MM directly
         # accepts overlapping rings -- that mistake let the acquisition propose
         # d2=540/d3=550 for 46 consecutive iterations, none of which could be
         # built.
-        ordering_ok = (d3 - d2) >= MIN_DIAM_SEPARATION_MM
+        ordering_ok = (((d3 - d2) >= MIN_DIAM_SEPARATION_MM)
+                       & ((d2 - hw["d1_inner_mm"]) >= MIN_DIAM_SEPARATION_MM)
+                       & ((D4_INNER_MM - d3) >= MIN_DIAM_SEPARATION_MM))
 
-        n_det2 = nd2_min + x_norm[..., 3] * nd2_range
-        max_nd2 = 4.0 * math.pi * (d2 / 2.0 + SCINT_RADIAL_MM / 2.0) / CELL_SPAN_MM
-        packing_ok = n_det2 < max_nd2
+        cap = lambda d: 4.0 * math.pi * (d / 2.0 + SCINT_RADIAL_MM / 2.0) / CELL_SPAN_MM
+        packing_ok = (n_det2 < cap(d2)) & (n_det1 < cap(hw["d1_inner_mm"])) & (N_DET_RING3 < cap(d3))
 
         return aperture_ok & ordering_ok & packing_ok
 
@@ -809,17 +869,42 @@ def get_next_candidate(results_csv: str):
     next_n_det2 = int(round(candidate_physical[0, 3].item()))
     next_d2 = candidate_physical[0, 4].item()
     next_d3 = candidate_physical[0, 5].item()
+    next_extra = candidate_physical[0, 6:].tolist()   # searched EXTRA_PARAMS; empty for 6-D
     # n_det values must be even (2 crystals per cell)
     if next_n_det1 % 2 != 0:
         next_n_det1 += 1
     if next_n_det2 % 2 != 0:
         next_n_det2 += 1
 
+    def _hw():
+        return hardware((next_diam, next_n_ap, next_n_det1, next_n_det2, next_d2, next_d3, *next_extra))
+
+    def _set_extra(p, v):
+        next_extra[PARAM_NAMES.index(p) - 6] = v
+
     # Final feasibility check (belt and suspenders)
-    if not is_feasible(next_diam, next_n_ap):
+    coll, thick, d1 = _hw()["coll_inner_diam_mm"], _hw()["ring_thickness_mm"], _hw()["d1_inner_mm"]
+    if not is_feasible(next_diam, next_n_ap, coll, thick):
         logger.warning(f"Candidate infeasible (d={next_diam:.4f}, n={next_n_ap}), clamping aperture_diam")
-        next_diam = min(next_diam, SAFETY_MARGIN * HR_CIRCUMFERENCE / next_n_ap - 0.01)
-    if not is_ring_ordering_ok(next_d2, next_d3):
+        if next_n_ap > max_apertures(coll, thick):
+            next_n_ap = max_apertures(coll, thick)
+            logger.warning(f"  n_apertures trimmed to {next_n_ap}, the most 0.8 mm apart on a "
+                           f"{coll:.1f} mm collimator")
+        next_diam = min(next_diam, SAFETY_MARGIN * (2.0 * math.pi * _aperture_radius(coll, thick))
+                        / next_n_ap - 0.01)
+    def _shrink_ring1():
+        """A searched ring 1 too close to ring 2: pull ring 1 in (1 um inside the rule)."""
+        new = max(EXTRA_PARAMS["d1_inner_mm"][0], next_d2 - MIN_DIAM_SEPARATION_MM - 1e-6)
+        logger.warning(f"Ring 1 too close to ring 2 (d1={d1:.1f}, d2={next_d2:.1f}); d1 set to {new:.1f}")
+        _set_extra("d1_inner_mm", new)
+        return new
+
+    # Only a searched ring 1 can clash with ring 2 (its 292 mm floor clears 260 mm),
+    # so with the 6-D vector this is skipped and the repair below is the old one.
+    if "d1_inner_mm" in PARAM_NAMES and not is_ring_ordering_ok(next_d2, next_d3, d1) \
+            and is_ring_ordering_ok(next_d2, next_d3, EXTRA_PARAMS["d1_inner_mm"][0]):
+        d1 = _shrink_ring1()
+    if not is_ring_ordering_ok(next_d2, next_d3, d1):
         # Repair by separating the diameters enough to clear ring 2's depth, then
         # pulling d2 in if d3 has hit its bound. The previous version used
         # MIN_RING_GAP_MM as a diameter offset, so for d2=540 it produced
@@ -832,13 +917,23 @@ def get_next_candidate(results_csv: str):
         logger.warning(f"Candidate violated ring clearance "
                        f"(d2={before[0]:.1f}, d3={before[1]:.1f}); "
                        f"repaired to d2={next_d2:.1f}, d3={next_d3:.1f}")
-        if not is_ring_ordering_ok(next_d2, next_d3):
+        if "d1_inner_mm" in PARAM_NAMES and not is_ring_ordering_ok(next_d2, next_d3, d1):
+            d1 = _shrink_ring1()        # ring 2 may have moved in
+        if not is_ring_ordering_ok(next_d2, next_d3, d1):
             # Repair cannot succeed from every starting point. Falling back to
             # the legacy layout is better than emitting a design the pipeline
             # will refuse to build and burning the iteration on a NaN row.
+            # (390/520 clears ring 1 for any d1_inner_mm up to its 330 bound.)
             logger.error(f"Repair failed; falling back to the legacy 390/520 layout")
             next_d2, next_d3 = 390.0, 520.0
-    if not is_ring_packing_ok(next_n_det1, next_n_det2, next_d2, next_d3):
+    if next_n_det1 >= max_crystals_on_ring(d1):
+        # Only reachable with a searched ring 1 diameter (at 260 mm the bound holds).
+        trimmed = int(max_crystals_on_ring(d1)) - 2
+        trimmed -= trimmed % 2
+        logger.warning(f"Ring 1 packing infeasible (n_det1={next_n_det1} at d1={d1:.1f} mm); "
+                       f"trimming n_det_ring1 to {trimmed}")
+        next_n_det1 = max(int(BOUNDS_MIN[2]), trimmed)
+    if not is_ring_packing_ok(next_n_det1, next_n_det2, next_d2, next_d3, d1):
         # Trim ring 2's crystal count to what actually fits, rounding down to an
         # even number. Better a slightly smaller ring than a geometry crash that
         # costs the whole iteration.
@@ -852,7 +947,7 @@ def get_next_candidate(results_csv: str):
     # --- Deduplication: reject if too close to a previously tried config ---
     all_x = torch.tensor(df_attempted.values, dtype=torch.double)
     candidate_vec = torch.tensor([next_diam, float(next_n_ap), float(next_n_det1),
-                                  float(next_n_det2), next_d2, next_d3],
+                                  float(next_n_det2), next_d2, next_d3, *next_extra],
                                  dtype=torch.double)
     # Normalize distances by parameter ranges to compare fairly
     ranges = bounds[1] - bounds[0]
@@ -871,10 +966,7 @@ def get_next_candidate(results_csv: str):
 
         # Filter feasible (aperture overlap, ring ordering, ring packing)
         feasible_mask = torch.tensor(
-            [is_feasible_full(X_phys[i, 0].item(), X_phys[i, 1].item(),
-                              X_phys[i, 2].item(), X_phys[i, 3].item(),
-                              X_phys[i, 4].item(), X_phys[i, 5].item())
-             for i in range(n_dedup)]
+            [is_feasible_full(*X_phys[i].tolist()) for i in range(n_dedup)]
         )
         X_feasible = X_phys[feasible_mask]
         if len(X_feasible) == 0:
@@ -913,6 +1005,7 @@ def get_next_candidate(results_csv: str):
                 next_n_det2 = int(round(best_cand[3].item()))
                 next_d2 = best_cand[4].item()
                 next_d3 = best_cand[5].item()
+                next_extra = best_cand[6:].tolist()
                 if next_n_det1 % 2 != 0:
                     next_n_det1 += 1
                 if next_n_det2 % 2 != 0:
@@ -920,7 +1013,8 @@ def get_next_candidate(results_csv: str):
                 logger.info(f"Dedup: selected diverse candidate (acq={acq_vals[best_idx]:.4f}, "
                             f"dist={diverse_dists[best_idx]:.4f}): "
                             f"d={next_diam:.4f} n={next_n_ap} nd1={next_n_det1} "
-                            f"nd2={next_n_det2} d2={next_d2:.1f} d3={next_d3:.1f}")
+                            f"nd2={next_n_det2} d2={next_d2:.1f} d3={next_d3:.1f}"
+                            + "".join(f" {p}={v:.2f}" for p, v in zip(PARAM_NAMES[6:], next_extra)))
             else:
                 logger.warning("No diverse candidates found — keeping original")
 
@@ -929,7 +1023,7 @@ def get_next_candidate(results_csv: str):
     # rounding, repairs and dedup), so a run log shows whether it meets the bounds.
     if c_info:
         x_fin = normalize(torch.tensor([[next_diam, float(next_n_ap), float(next_n_det1),
-                                         float(next_n_det2), next_d2, next_d3]],
+                                         float(next_n_det2), next_d2, next_d3, *next_extra]],
                                        dtype=torch.double), bounds)
         with torch.no_grad():
             post = model.posterior(x_fin)
@@ -944,12 +1038,16 @@ def get_next_candidate(results_csv: str):
                 # The constraint is soft (it weights the acquisition), so a
                 # proposal can still be predicted outside; say so in the log.
                 logger.warning(f"Proposal more likely outside than inside the {col} bounds")
+    if not is_feasible_full(next_diam, next_n_ap, next_n_det1, next_n_det2, next_d2, next_d3, *next_extra):
+        logger.error("Proposal fails the feasibility rules after repair; the geometry generator "
+                     "will likely reject it")
     logger.info(f"SUGGESTION -> aperture_diam={next_diam:.4f} mm | "
                 f"n_apertures={next_n_ap} | "
                 f"n_det_ring1={next_n_det1} | n_det_ring2={next_n_det2} | "
-                f"d2_inner={next_d2:.1f} mm | d3_inner={next_d3:.1f} mm")
+                f"d2_inner={next_d2:.1f} mm | d3_inner={next_d3:.1f} mm"
+                + "".join(f" | {p}={v:.3f}" for p, v in zip(PARAM_NAMES[6:], next_extra)))
 
-    return next_diam, next_n_ap, next_n_det1, next_n_det2, next_d2, next_d3
+    return (next_diam, next_n_ap, next_n_det1, next_n_det2, next_d2, next_d3, *next_extra)
 
 
 if __name__ == "__main__":
@@ -961,7 +1059,7 @@ if __name__ == "__main__":
                              "(fwhm_mean, asci_pct, sensitivity_mean, mpxi_mean, cnr_mean)")
     args = parser.parse_args()
 
-    diam, n_ap, n_det1, n_det2, d2_inner, d3_inner = get_next_candidate(args.results_csv)
+    diam, n_ap, n_det1, n_det2, d2_inner, d3_inner, *extra = get_next_candidate(args.results_csv)
     print(f"\nSuggested next config:")
     print(f"  aperture_diam   = {diam:.4f} mm")
     print(f"  n_apertures     = {n_ap}")
@@ -969,3 +1067,5 @@ if __name__ == "__main__":
     print(f"  n_det_ring2     = {n_det2}")
     print(f"  d2_inner        = {d2_inner:.1f} mm")
     print(f"  d3_inner        = {d3_inner:.1f} mm")
+    for p, v in zip(PARAM_NAMES[6:], extra):
+        print(f"  {p:<16}= {v:.3f}")

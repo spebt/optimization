@@ -23,6 +23,10 @@
 #   MAX_ITERS       optimizer iterations per search (default 100)
 #   MOBO_OBJECTIVES, MOBO_CONSTRAINTS, MOBO_RING2_MAX  as in mobo_agent.py
 #                   (defaults: CNR alone, MPXI 1.5-2.5, ring 2 up to 960)
+#   MOBO_EXTRA_PARAMS  stage 2 hardware (mobo_agent.EXTRA_PARAMS); it holds commas,
+#                   so export it before sbatch --export=ALL,... rather than inside it
+#   CNR_DRAWS, CNR_THREADS  noise draws averaged per design and that step's threads
+#                   (defaults 1 and 2, as before)
 #
 # Production (one job per node, each with its own SEARCH_ROOT):
 #   sbatch --qos=long --time=6-00:00:00 \
@@ -35,6 +39,7 @@
 #SBATCH --exclude=alphagh01
 #SBATCH --nodes=1
 #SBATCH --exclusive
+#SBATCH --no-requeue
 #SBATCH --mem=0
 #SBATCH --output=/projects/su/ryao1/develop/oshah/logs/searches_%j.out
 
@@ -53,9 +58,22 @@ export MOBO_EXECUTOR=local CNR_CACHE_PPDFS=1
 export MOBO_OBJECTIVES=${MOBO_OBJECTIVES:-cnr_sector_mean}
 export MOBO_CONSTRAINTS=${MOBO_CONSTRAINTS:-mpxi_windowed_active_mean:1.5:2.5}
 export MOBO_RING2_MAX=${MOBO_RING2_MAX:-960}
+export MOBO_EXTRA_PARAMS=${MOBO_EXTRA_PARAMS:-} CNR_DRAWS=${CNR_DRAWS:-1} CNR_THREADS=${CNR_THREADS:-2}
 export CUDA_VISIBLE_DEVICES="" HDF5_USE_FILE_LOCKING=FALSE MPLBACKEND=Agg
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 source "$SPEBT_VENV/bin/activate"
+
+# A full scratch empties the results CSVs being rewritten and, until a storage fix, can take
+# Grace nodes down (stage 2, 29 Nov 2026; Empire AI asks for under 4.5 TB), so the job
+# stops itself once the quota is FULL_AT used, and a resubmitted one does not start.
+FULL_AT=${FULL_AT:-0.85}
+scratch_full() {
+  lfs quota -u "$USER" /ddn/scratch 2>/dev/null |
+    awk -v t="$FULL_AT" 'NR==3 {u=$2; gsub(/\*/, "", u); if ($4 > 0 && u / $4 >= t) f=1} END {exit !f}'
+}
+if scratch_full; then
+  echo "scratch is at least $FULL_AT of its quota at $(date): not starting"; exit 1
+fi
 
 if [ ! -d "$SEARCH_ROOT" ]; then
   echo "creating searches in $SEARCH_ROOT: make_searches.py ${SETUP:?set SETUP for the first run}"
@@ -65,15 +83,17 @@ SEARCHES=$(find "$SEARCH_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | tr '\n' 
 echo "searches job $JOB on $(hostname) at $(date), code $(cat $CODE/COMMIT)"
 echo "searches: $SEARCHES"
 echo "objectives $MOBO_OBJECTIVES | constraints $MOBO_CONSTRAINTS | ring 2 <= $MOBO_RING2_MAX | $MAX_ITERS iterations"
+echo "extra parameters '${MOBO_EXTRA_PARAMS}' | $CNR_DRAWS noise draw(s) per design, $CNR_THREADS threads"
 mkdir -p "$P/logs"
 PROV=$P/logs/searches_${JOB}_provenance.txt
 { cat "$CODE/COMMIT"; hostname; lscpu | grep -E "Model name|^CPU\(s\)"; env | grep -E "^MOBO_|^CNR_|^SPEBT"; pip freeze; } > "$PROV"
 
 evaluate_pending() {   # the fresh start's designs, through the same pipeline
-  local S=$1 name diam nap nd1 nd2 d2 d3 state
+  local S=$1 name diam nap nd1 nd2 d2 d3 thick coll d1 state
   [ -f "$S/lhs_pending.csv" ] || return 0
   mkdir -p "$S/slurm_logs/out" "$S/slurm_logs/err"
-  while IFS=, read -r name diam nap nd1 nd2 d2 d3 || [ -n "$name" ]; do
+  # thick, coll, d1: stage 2 files list the three EXTRA_PARAMS; older files end at d3
+  while IFS=, read -r name diam nap nd1 nd2 d2 d3 thick coll d1 || [ -n "$name" ]; do
     [ "$name" = config ] && continue
     # The design's state in the results CSV. Read it with pandas: config is not
     # the first column (eai-v1 tested "^name," and so re-ran every design).
@@ -92,10 +112,11 @@ EOF
       no_cnr)   # metrics row but no CNR (stopped in step 4): only the CNR step
         python "$CODE/optimization/compute_cnr.py" --work_dir "$S/$name" --phantom_path "$PHANTOM_PATH" \
           --out_csv "$S/results_summary_mobo.csv" --config_name "$name" --iterations 150 \
-          --seed_from_config --cache_ppdfs >> "$S/slurm_logs/out/${name}_local.out" 2>&1 ;;
+          --seed_from_config --cache_ppdfs --n_draws "$CNR_DRAWS" >> "$S/slurm_logs/out/${name}_local.out" 2>&1 ;;
       *)
         CONFIG_NAME=$name WORK_DIR=$S/$name APERTURE_DIAM=$diam N_APERTURES=$nap \
         N_DET_RING1=$nd1 N_DET_RING2=$nd2 D2_INNER=$d2 D3_INNER=$d3 A_MM=0.2 B_MM=0.2 \
+        RING_THICKNESS_MM=${thick:-2.5} COLL_INNER_DIAM=${coll:-67.5} D1_INNER=${d1:-260.0} \
         RESULTS_CSV=$S/results_summary_mobo.csv \
           bash "$CODE/optimization/run_sai_pipeline.sh" \
           > "$S/slurm_logs/out/${name}_local.out" 2> "$S/slurm_logs/err/${name}_local.err" ;;
@@ -141,7 +162,13 @@ for S in $SEARCHES; do
   slot "$S" &
   PIDS+=($!)
 done
-( while true; do sleep "$PRUNE_EVERY"; housekeeping; done ) &
+( while true; do
+    sleep "$PRUNE_EVERY"; housekeeping
+    if scratch_full; then
+      echo "[$(date +%H:%M)] scratch is at least $FULL_AT of its quota: stopping job $JOB"
+      [ "$JOB" != local ] && scancel "$JOB"
+    fi
+  done ) &
 HK=$!
 wait "${PIDS[@]}"
 kill $HK 2>/dev/null

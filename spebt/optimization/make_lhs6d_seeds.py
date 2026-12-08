@@ -59,12 +59,12 @@ def to_physical(u):
     x = lo + u * (hi - lo)
     rows = []
     for r in x:
-        diam, n_ap, nd1, nd2, d2, d3 = r
+        diam, n_ap, nd1, nd2, d2, d3, *extra = r      # extra: MOBO_EXTRA_PARAMS, if set
         nd1, nd2 = int(round(nd1)), int(round(nd2))
         # Two crystals per cell, so detector counts must be even.
         nd1 += nd1 % 2
         nd2 += nd2 % 2
-        rows.append((float(diam), int(round(n_ap)), nd1, nd2, float(d2), float(d3)))
+        rows.append((float(diam), int(round(n_ap)), nd1, nd2, float(d2), float(d3), *map(float, extra)))
     return rows
 
 

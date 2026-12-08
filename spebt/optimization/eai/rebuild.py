@@ -38,7 +38,20 @@ import pandas as pd
 VECTOR = {"APERTURE_DIAM": "aperture_diam_mm", "N_APERTURES": "n_apertures",
           "N_DET_RING1": "n_det_ring1", "N_DET_RING2": "n_det_ring2",
           "D2_INNER": "d2_inner_mm", "D3_INNER": "d3_inner_mm"}
+# Optional columns (Nov 2026 screen): hardware the searches held fixed; a missing or
+# empty one keeps run_sai_pipeline.sh's default, the built system's value.
+EXTRA = {"SCINT_RADIAL_MM": "scint_radial_mm", "RING_THICKNESS_MM": "ring_thickness_mm",
+         "N_DET_RING3": "n_det_ring3", "N_DET_RING4": "n_det_ring4", "D1_INNER": "d1_inner_mm",
+         "D4_INNER": "d4_inner_mm", "COLL_INNER_DIAM": "coll_inner_diam_mm",
+         "APERTURE_PLACEMENT": "aperture_placement", "APERTURE_SEED": "aperture_seed"}
 PPDFS = "position_*_ppdfs_t8_*.hdf5"
+RECON = os.path.join("cnr_inloop", "recon_mlem_T8.npz")      # the in-loop image, kept for viewing
+
+
+def env_value(col, v):
+    if col == "aperture_placement":
+        return str(v)
+    return str(int(v)) if col.startswith("n_") or col == "aperture_seed" else repr(float(v))
 BUILT = "results_rebuild.csv"
 
 
@@ -62,7 +75,7 @@ def target(r, root):
     return r["work_dir"] if n_ppdfs(r.get("work_dir")) == 16 else os.path.join(root, search, config)
 
 
-def build(r, code):
+def build(r, code, logs=None):
     """Wipe any unfinished attempt, then one pipeline run with the design's exact
     parameters (repr keeps every digit)."""
     t = r["target"]
@@ -72,11 +85,17 @@ def build(r, code):
             os.remove(f)
     env = dict(os.environ, CONFIG_NAME=r["name"].split("__", 1)[1], WORK_DIR=t,
                A_MM="0.2", B_MM="0.2", RESULTS_CSV=os.path.join(t, BUILT),
-               **{k: str(int(r[c])) if c.startswith("n_") else repr(float(r[c])) for k, c in VECTOR.items()})
+               **{k: str(int(r[c])) if c.startswith("n_") else repr(float(r[c])) for k, c in VECTOR.items()},
+               **{k: env_value(c, r[c]) for k, c in EXTRA.items() if c in r and not pd.isna(r[c])})
     with open(os.path.join(t, "rebuild.log"), "w") as log:
         rc = subprocess.run(["bash", os.path.join(code, "optimization", "run_sai_pipeline.sh")],
                             env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     print(f"built {r['name']}: exit {rc}", flush=True)
+    if logs and os.path.exists(os.path.join(t, RECON)):      # as each design finishes, to watch progress
+        os.makedirs(logs, exist_ok=True)
+        for f, out in ((RECON, "recon.npz"), (BUILT, "csv"), ("geometry_gen.log", "geometry.log")):
+            if os.path.exists(os.path.join(t, f)):
+                shutil.copy(os.path.join(t, f), os.path.join(logs, f"{r['name']}.{out}"))
 
 
 def reproduces(r, b):
@@ -114,7 +133,7 @@ def main():
     print(f"{len(d)} designs: {int((~d.built_here).sum())} have their own PPDFs, "
           f"{int(d.built_here.sum()) - len(todo)} already rebuilt, {len(todo)} to build", flush=True)
     with ThreadPoolExecutor(a.par) as ex:
-        list(ex.map(lambda r: build(r, a.code), [r for _, r in todo.iterrows()]))
+        list(ex.map(lambda r: build(r, a.code, a.logs), [r for _, r in todo.iterrows()]))
 
     unbuilt, wrong = [], []
     for _, r in d[d.built_here].iterrows():

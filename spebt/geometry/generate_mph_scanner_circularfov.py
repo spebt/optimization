@@ -183,12 +183,25 @@ if __name__ == "__main__":
                         help="Inner diameter of detector ring 2 in mm (default: 390.0)")
     parser.add_argument("--d3_inner", type=float, default=520.0,
                         help="Inner diameter of detector ring 3 in mm (default: 520.0)")
+    # Hardware held fixed until the Nov 2026 screen; the defaults reproduce the built
+    # system's rings and collimator, so existing invocations are unaffected.
+    parser.add_argument("--n_det_ring3", type=int, default=960, help="Crystals on ring 3 (even)")
+    parser.add_argument("--n_det_ring4", type=int, default=1200, help="Crystals on ring 4 (even)")
+    parser.add_argument("--d1_inner", type=float, default=260.0, help="Inner diameter of ring 1 (mm)")
+    parser.add_argument("--d4_inner", type=float, default=650.0, help="Inner diameter of ring 4 (mm)")
+    parser.add_argument("--coll_inner_diam", type=float, default=67.5,
+                        help="Inner diameter of the tungsten collimator ring (mm)")
+    parser.add_argument("--aperture_placement", choices=["uniform", "random"], default="uniform",
+                        help="uniform: evenly spaced; random: uniformly random with at least 0.8 mm between "
+                             "centres, as in the built system")
+    parser.add_argument("--aperture_seed", type=int, default=int(os.getenv("HR_APERTURE_SEED", "2025")),
+                        help="Seed for random placement")
     parser.add_argument("--output_dir", type=str, default=None,
                         help="Output directory for .tensor file (default: current dir)")
     cli_args = parser.parse_args()
 
     # ===== HR ring parameters =====
-    RING_INNER_DIAM_MM = 67.5
+    RING_INNER_DIAM_MM = cli_args.coll_inner_diam
     RING_THICKNESS_MM  = cli_args.ring_thickness
     APERTURE_DIAM_MM   = cli_args.aperture_diam
     MIN_SPACING_MM     = 0.8
@@ -201,8 +214,8 @@ if __name__ == "__main__":
     # Rings 1 and 4 are fixed; rings 2 and 3 are MOBO design variables. Defaults
     # reproduce the original fixed [260, 390, 520, 650] layout exactly, so
     # existing invocations are unaffected.
-    D1_INNER_MM = 260.0
-    D4_INNER_MM = 650.0
+    D1_INNER_MM = cli_args.d1_inner
+    D4_INNER_MM = cli_args.d4_inner
     MIN_RING_GAP_MM = 10.0   # RY, Jul 2026: 10 mm covers mounting and cooling
     RING_INNER_DIAMS_MM = [D1_INNER_MM, cli_args.d2_inner, cli_args.d3_inner, D4_INNER_MM]
 
@@ -233,7 +246,10 @@ if __name__ == "__main__":
         raise ValueError(f"--n_det_ring1 must be even (got {N_DET_RING1}), each cell has 2 crystals")
     if N_DET_RING2 % 2 != 0:
         raise ValueError(f"--n_det_ring2 must be even (got {N_DET_RING2}), each cell has 2 crystals")
-    DETS_PER_RING       = [N_DET_RING1, N_DET_RING2, 40*12*2, 40*15*2]  # rings 3-4 unchanged
+    for _k, _n in ((3, cli_args.n_det_ring3), (4, cli_args.n_det_ring4)):
+        if _n % 2 != 0:
+            raise ValueError(f"--n_det_ring{_k} must be even (got {_n}), each cell has 2 crystals")
+    DETS_PER_RING       = [N_DET_RING1, N_DET_RING2, cli_args.n_det_ring3, cli_args.n_det_ring4]
     SCINT_TANGENT_MM    = 0.84
     SCINT_RADIAL_MM     = cli_args.scint_radial_mm
     INTRA_GAP_MM        = 0.84
@@ -299,12 +315,44 @@ if __name__ == "__main__":
         v4 = torch.tensor([r_in_val * math.cos(th2), r_in_val * math.sin(th2)], dtype=torch.float32)
         return torch.stack([v1, v2, v3, v4], dim=0)
 
+    # Aperture angles: evenly spaced (the original path, kept bit for bit), or random with
+    # each wall then running from the opening to the midpoint with its neighbour.
+    th_centers = [i * dtheta_cell for i in range(APERTURE_COUNT)]
+    if cli_args.aperture_placement == "random":
+        rng = random.Random(cli_args.aperture_seed)
+        # 0.8 mm between centres, as in the built system: the chord (what the check below measures),
+        # not the arc, plus 1 um so float32 rounding cannot fail a gap drawn at the minimum
+        min_ang = 2.0 * math.asin((MIN_SPACING_MM + 1e-3) / (2.0 * r_center_ap))
+        free = 2.0 * math.pi - APERTURE_COUNT * min_ang
+        if free <= 0:
+            raise ValueError(f"{APERTURE_COUNT} apertures do not fit {MIN_SPACING_MM} mm apart")
+        e = [rng.expovariate(1.0) for _ in range(APERTURE_COUNT)]   # uniform over valid spacings
+        th = rng.uniform(0.0, 2.0 * math.pi)
+        th_centers = []
+        for g in e:
+            th_centers.append(th)
+            th += min_ang + free * g / sum(e)
+        gaps = [(th_centers[(i + 1) % APERTURE_COUNT] - th_centers[i]) % (2.0 * math.pi)
+                for i in range(APERTURE_COUNT)]
+        if min(gaps) < min_ang or min(gaps) <= dtheta_open:
+            raise ValueError(f"apertures {min(gaps) * r_center_ap:.3f} mm apart (need {MIN_SPACING_MM} mm "
+                             f"and more than the {APERTURE_DIAM_MM} mm opening)")
+        base_aperture_centers = torch.tensor(
+            [(r_center_ap * math.cos(t), r_center_ap * math.sin(t)) for t in th_centers], dtype=torch.float32)
+        print(f"Aperture placement: random (seed {cli_args.aperture_seed}); centre gaps "
+              f"{min(gaps) * r_center_ap:.3f} to {max(gaps) * r_center_ap:.3f} mm")
+
     # for each cell: make left wall and right wall around the aperture opening
     for i in range(APERTURE_COUNT):
-        th_center = i * dtheta_cell
+        th_center = th_centers[i]
 
-        th_left_mid  = th_center - 0.5 * dtheta_cell
-        th_right_mid = th_center + 0.5 * dtheta_cell
+        if cli_args.aperture_placement == "uniform":
+            th_left_mid  = th_center - 0.5 * dtheta_cell
+            th_right_mid = th_center + 0.5 * dtheta_cell
+        else:
+            gap_l = (th_center - th_centers[i - 1]) % (2.0 * math.pi)
+            gap_r = (th_centers[(i + 1) % APERTURE_COUNT] - th_center) % (2.0 * math.pi)
+            th_left_mid, th_right_mid = th_center - 0.5 * gap_l, th_center + 0.5 * gap_r
 
         th_open_left  = th_center - 0.5 * dtheta_open
         th_open_right = th_center + 0.5 * dtheta_open
@@ -381,7 +429,10 @@ if __name__ == "__main__":
             "aperture_diameter_mm": APERTURE_DIAM_MM,
             "aperture_min_spacing_mm": MIN_SPACING_MM,
             "aperture_count": APERTURE_COUNT,
-            "fov_diameter_mm": FOV_DIAMETER_MM
+            "fov_diameter_mm": FOV_DIAMETER_MM,
+            # only when random, so a default run writes the same file as before
+            **({"aperture_placement": "random", "aperture_seed": cli_args.aperture_seed}
+               if cli_args.aperture_placement == "random" else {}),
         },
         "motion_parameters": {
             "n_rotational_steps_defined": n_rotations_for_motion,

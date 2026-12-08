@@ -2535,7 +2535,7 @@ def _opt_dir():
 def _clean_env(**overrides):
     env = dict(os.environ)
     for k in ("MOBO_OBJECTIVES", "MOBO_CONSTRAINTS", "MOBO_RING2_MAX", "MOBO_EXECUTOR",
-              "MOBO_CODE_DIR", "MOBO_RESULTS_DIR"):
+              "MOBO_CODE_DIR", "MOBO_RESULTS_DIR", "MOBO_EXTRA_PARAMS"):
         env.pop(k, None)
     env.update(overrides)
     return env
@@ -2682,6 +2682,19 @@ class TestPruneMpxiWindow:
         assert r.returncode == 0, r.stderr
         left = {n for n, _, _ in rows if (tmp_path / n / "position_000_ppdfs_t8_00.hdf5").exists()}
         assert left == {"mobo_0000_a", "mobo_0001_b"}
+
+    def test_starting_designs_of_any_dimension_are_pruned(self, tmp_path):
+        """Stage 2 names its starts lhs9d_: they must be pruned like lhs6d_ ones."""
+        for name in ("lhs9d_e101_000", "lhs9d_e101_001", "lhs6d_000", "other_000"):
+            self._design(tmp_path, name)
+        pd.DataFrame([("lhs9d_e101_000", 5.0, 2.0), ("lhs9d_e101_001", 1.0, 2.0),
+                      ("lhs6d_000", 2.0, 2.0), ("other_000", 0.5, 2.0)],
+                     columns=["config", "cnr_sector_mean", "mpxi_windowed_active_mean"]).to_csv(
+            tmp_path / "results_summary_mobo.csv", index=False)
+        r = self._prune(tmp_path, "--keep_top", "1", "--delete")
+        assert r.returncode == 0, r.stderr
+        left = {d.name for d in tmp_path.iterdir() if (d / "position_000_ppdfs_t8_00.hdf5").exists()}
+        assert left == {"lhs9d_e101_000", "other_000"}
 
     def test_design_without_a_row_is_never_pruned(self, tmp_path):
         """Its pipeline is still running: the PPDFs are in use."""
@@ -3314,3 +3327,99 @@ class TestApplyRules:
         pd.DataFrame(dict(iteration=range(1, 301), cnr_sector_mean=[4.0] * 300)).to_csv(d / "dense_cnr.csv", index=False)
         with pytest.raises(SystemExit, match="without 400 iterations"):
             ar.load([str(tmp_path / "c")])
+
+
+class TestStage2ExtraParams:
+    """MOBO_EXTRA_PARAMS (Nov 2026 stage 2) appends collimator thickness and diameter and
+    ring 1's diameter to the design vector. Unset must leave the 6-D search exactly as it
+    was; set, every proposal must pass the rules the geometry generator enforces. Read at
+    import time, so mobo_agent runs in a subprocess."""
+
+    ALL3 = "ring_thickness_mm,coll_inner_diam_mm,d1_inner_mm"
+
+    def _run(self, extra, code, timeout=600):
+        env = _clean_env(**({} if extra is None else {"MOBO_EXTRA_PARAMS": extra}))
+        return subprocess.run(
+            [sys.executable, "-c", f"import sys; sys.path.insert(0, {_opt_dir()!r});\n"
+                                   f"import mobo_agent as ma\n{code}"],
+            capture_output=True, text=True, env=env, timeout=timeout)
+
+    def test_unset_keeps_the_6d_box(self):
+        r = self._run(None, "print(ma.DIM, ma.BOUNDS_MIN, ma.BOUNDS_MAX)")
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.strip() == ("6 [0.2, 60.0, 120.0, 180.0, 292.0, 385.0] "
+                                    "[1.0, 270.0, 660.0, 1362.0, 540.0, 618.0]")
+
+    @pytest.mark.parametrize("bad", ["ring_thickness", "d1_inner_mm,d1_inner_mm", "scint_radial_mm"])
+    def test_bad_names_refused(self, bad):
+        r = self._run(bad, "pass")
+        assert r.returncode != 0 and "MOBO_EXTRA_PARAMS" in r.stdout + r.stderr
+
+    def test_feasibility_follows_the_hardware(self):
+        code = ("built = [0.28, 191, 414, 960, 401.5, 512.3]\n"
+                "print(ma.DIM, ma.is_feasible_full(*built, 2.5, 67.5, 260.0),\n"
+                "      ma.is_feasible_full(*built[:1], 230, *built[2:], 1.5, 55.0, 260.0),\n"  # 0.8 mm spacing
+                "      ma.is_feasible_full(*built[:1], ma.max_apertures(55.0, 1.5), *built[2:], 1.5, 55.0, 260.0),\n"
+                "      ma.is_feasible_full(*built, 2.5, 67.5, 380.0),\n"                       # ring 1 into ring 2
+                "      ma.is_feasible_full(*built[:2], 600, *built[3:], 2.5, 67.5, 230.0))\n")   # ring 1 packing
+        r = self._run(self.ALL3, code)
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.split() == ["9", "True", "False", "True", "False", "False"]
+
+    def test_9d_proposals_are_feasible(self, tmp_path):
+        """A synthetic archive whose CNR peaks inside the new dimensions; the proposal must
+        be a feasible 9-vector, and the starting designs must be too."""
+        code = f"""
+import numpy as np, pandas as pd, torch
+import make_lhs6d_seeds as lhs
+rng = np.random.default_rng(3)
+X = [d for d in lhs.to_physical(lhs.sample_lhs(200, rng, ma.DIM)) if ma.is_feasible_full(*d)][:21]
+d = pd.DataFrame(X, columns=ma.PARAM_NAMES)
+d.insert(0, "config", [f"s{{i}}" for i in range(len(d))])
+d["cnr_sector_mean"] = (5 - ((d.ring_thickness_mm - 2.2) ** 2) - ((d.coll_inner_diam_mm - 70) / 12) ** 2
+                        - ((d.d1_inner_mm - 250) / 50) ** 2 + d.n_apertures / 400)
+d["mpxi_windowed_active_mean"] = 1.2 + d.n_apertures / 250
+p = {str(tmp_path / "a.csv")!r}
+d.to_csv(p, index=False)
+torch.manual_seed(0)
+c = ma.get_next_candidate(p)
+print(len(X), len(c), ma.is_feasible_full(*c))
+"""
+        env_extra = self.ALL3
+        r = subprocess.run(
+            [sys.executable, "-c", f"import sys; sys.path.insert(0, {_opt_dir()!r});\n"
+                                   f"import mobo_agent as ma\n{code}"],
+            capture_output=True, text=True, timeout=600, cwd=_opt_dir(),
+            env=_clean_env(MOBO_EXTRA_PARAMS=env_extra, MOBO_OBJECTIVES="cnr_sector_mean",
+                           MOBO_CONSTRAINTS="mpxi_windowed_active_mean:1.5:2.5", MOBO_RING2_MAX="960"))
+        assert r.returncode == 0, r.stderr[-3000:]
+        assert r.stdout.split()[-3:] == ["21", "9", "True"]
+
+
+@pytest.mark.skipif(not os.path.exists(_PHANTOM), reason="needs the 10 mm hot-rod phantom")
+class TestCnrDraws:
+    """compute_cnr.py --n_draws averages noise draws s, s+1, ...; draw 0 must be the
+    single-draw run bit for bit, so CNR_DRAWS=1 changes nothing."""
+
+    def test_draw_0_is_the_single_draw(self, tmp_path):
+        rng = np.random.default_rng(2)
+        work = tmp_path / "design"
+        work.mkdir()
+        for i in range(2):
+            a = (rng.random((60, 40000), dtype=np.float32) ** 8) * 1e-3
+            with h5py.File(work / f"position_000_ppdfs_t8_0{i}.hdf5", "w") as f:
+                f.create_dataset("ppdfs", data=a)
+        base = [sys.executable, os.path.join(_opt_dir(), "compute_cnr.py"), "--work_dir", str(work),
+                "--phantom_path", _PHANTOM, "--config_name", "x", "--seed", "5", "--iterations", "6"]
+        for sub, n in (("one", "1"), ("three", "3")):
+            r = subprocess.run(base + ["--out_subdir", sub, "--out_csv", str(tmp_path / f"{sub}.csv"),
+                                       "--n_draws", n], capture_output=True, text=True, timeout=600)
+            assert r.returncode == 0, r.stderr[-3000:]
+        assert np.array_equal(np.load(work / "one" / "recon_mlem_T8.npz")["final"],
+                              np.load(work / "three" / "recon_mlem_T8.npz")["final"])
+        one = pd.read_csv(tmp_path / "one.csv", float_precision="round_trip")
+        three = pd.read_csv(tmp_path / "three.csv", float_precision="round_trip")
+        assert "cnr_n_draws" not in one.columns
+        assert three.cnr_n_draws.iloc[0] == 3
+        assert (work / "three_d2" / "recon_mlem_T8.npz").exists()
+        assert np.isfinite(three.cnr_sector_mean_sd.iloc[0])

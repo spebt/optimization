@@ -387,11 +387,10 @@ def _per_beam_radial_fwhm(mask_row, ppdf_row, beam_id, angle):
     return 2.355 * math.sqrt(var_r)
 
 
-# Detector counts on rings 3 and 4 are fixed in the geometry generator
-# (generate_mph_scanner_circularfov.py: DETS_PER_RING = [n1, n2, 40*12*2, 40*15*2]).
-# Only rings 1 and 2 are design variables.
-N_DET_RING3 = 40 * 12 * 2   # 960
-N_DET_RING4 = 40 * 15 * 2   # 1200
+# Detector counts on rings 3 and 4: the built system's 960 and 1200 unless the
+# pipeline varies them (run_sai_pipeline.sh passes N_DET_RING3/4 to the generator).
+N_DET_RING3 = int(os.environ.get("N_DET_RING3", 960))
+N_DET_RING4 = int(os.environ.get("N_DET_RING4", 1200))
 
 # Ring weights for the weighted PPDS variant, innermost -> outermost.
 # Rationale (RY, Jul 2026): outer rings sit further from the aperture, so their
@@ -729,6 +728,10 @@ def main():
                         help="Inner diameter of detector ring 2 (D2/D3 design variable)")
     parser.add_argument("--d3_inner_mm", type=float, default=None,
                         help="Inner diameter of detector ring 3 (D2/D3 design variable)")
+    # The hardware the Nov 2026 stage 2 search can vary (mobo_agent.EXTRA_PARAMS). Recorded
+    # whenever given, so a new results CSV carries them in its header from its first row.
+    for p in ("ring_thickness_mm", "coll_inner_diam_mm", "d1_inner_mm"):
+        parser.add_argument(f"--{p}", type=float, default=None)
     parser.add_argument("--force_zero", action="store_true",
                         help="Write NaN row (for infeasible configs)")
     parser.add_argument("--reason", type=str, default="",
@@ -767,6 +770,9 @@ def main():
         results["d2_inner_mm"] = args.d2_inner_mm
     if args.d3_inner_mm is not None:
         results["d3_inner_mm"] = args.d3_inner_mm
+    for p in ("ring_thickness_mm", "coll_inner_diam_mm", "d1_inner_mm"):
+        if getattr(args, p) is not None:
+            results[p] = getattr(args, p)
 
     # Append to CSV (create with header if new). We MUST align to the
     # existing header's column order — the CSV may have extra columns

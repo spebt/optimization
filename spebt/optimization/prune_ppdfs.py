@@ -58,6 +58,7 @@ are the best in-window ones, which need not be the best overall.
 """
 import argparse
 import os
+import re
 import shutil
 import sys
 import time
@@ -71,6 +72,9 @@ PRUNE_GLOBS = ("position_",)
 # Deleted as well with --masks: about 1.1 GB per design, which over a campaign
 # of thousands of designs outgrows a 5 TB scratch quota on its own.
 MASK_GLOBS = ("beams_masks_", "beams_properties_", "asci_histogram_")
+# Design directories: the optimizer's, the Latin hypercube starts in any dimension
+# (lhs6d_, lhs9d_ ...; stage 2 filled scratch when only lhs6d_ was matched), ring 2 checks.
+DESIGN_DIR = r"(mobo_|lhs\d+d_|ring2_)"
 
 RESULTS_NAME = "results_summary_mobo.csv"
 OUTCOME = "cnr_sector_mean"
@@ -155,8 +159,7 @@ def main():
 
     work_dirs = [d for d in sorted(os.listdir(args.results_dir))
                  if os.path.isdir(os.path.join(args.results_dir, d))
-                 and (d.startswith("mobo_") or d.startswith("lhs6d_")
-                      or d.startswith("ring2_"))]
+                 and re.match(DESIGN_DIR, d)]
 
     # Rank each design once, and only designs whose files are here: a warm
     # start's copied rows (measured elsewhere) and repeated rows would otherwise

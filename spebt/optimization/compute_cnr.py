@@ -161,7 +161,7 @@ def compute_cnr_for_work_dir(
 
 def _write_cnr_to_csv(out_csv: str, config_name: str, cnr: float,
                       sector_mean: float = float("nan"),
-                      sectors=None) -> None:
+                      sectors=None, extra=None) -> None:
     """Set the CNR columns for the row matching config_name.
 
     cnr_sector_mean is the objective the optimizer reads; cnr_mean is kept so
@@ -174,6 +174,7 @@ def _write_cnr_to_csv(out_csv: str, config_name: str, cnr: float,
     if sectors is not None:
         for i, v in enumerate(np.asarray(sectors, dtype=float)):
             vals[f"cnr_sector{i}"] = float(v)
+    vals.update(extra or {})
 
     if not os.path.exists(out_csv):
         pd.DataFrame([{"config": config_name, **vals}]).to_csv(out_csv, index=False)
@@ -231,7 +232,14 @@ def main():
                         help="Derive the noise seed from --config_name so the run "
                              "is reproducible while different designs still get "
                              "independent draws. This is what the pipeline uses.")
+    parser.add_argument("--n_draws", type=int, default=1,
+                        help="Average this many noise draws, seeds s, s+1, ... "
+                             "Draw 0 is the single-draw run, written to --out_subdir; "
+                             "draw k goes to <out_subdir>_d<k>. Every CNR column is the "
+                             "mean over draws, plus cnr_n_draws and cnr_sector_mean_sd.")
     args = parser.parse_args()
+    if args.n_draws < 1:
+        parser.error("--n_draws must be at least 1")
 
     if args.force_nan:
         print(f"[{args.config_name}] FORCE_NAN: {args.reason}")
@@ -242,28 +250,46 @@ def main():
     if seed is None and args.seed_from_config:
         seed = seed_from_config_name(args.config_name)
         print(f"[{args.config_name}] noise seed {seed} (derived from config name)")
+    if args.n_draws > 1 and seed is None:
+        parser.error("--n_draws > 1 needs --seed or --seed_from_config, so every draw is reproducible")
 
     t0 = time.time()
     if args.cache_ppdfs:
-        rrc.h5py = CachedH5()
+        rrc.h5py = CachedH5()       # one read of the PPDFs serves every draw
+    draws = []
     try:
-        cnr, sector_mean, sectors = compute_cnr_for_work_dir(
-            args.work_dir, args.phantom_path,
-            iterations=args.iterations,
-            T_sec=args.T_sec, e_hot=args.e_hot, e_bg=args.e_bg,
-            out_subdir=args.out_subdir, seed=seed,
-        )
+        for k in range(args.n_draws):
+            draws.append(compute_cnr_for_work_dir(
+                args.work_dir, args.phantom_path,
+                iterations=args.iterations,
+                T_sec=args.T_sec, e_hot=args.e_hot, e_bg=args.e_bg,
+                out_subdir=args.out_subdir if k == 0 else f"{args.out_subdir}_d{k}",
+                seed=None if seed is None else seed + k,
+            ))
+            if args.n_draws > 1:
+                print(f"[{args.config_name}] draw {k}: CNR sector-mean {draws[-1][1]:.4f} "
+                      f"({time.time() - t0:.0f} s so far)")
     finally:
         rrc.h5py = h5py
     elapsed = time.time() - t0
+
+    if args.n_draws == 1:
+        (cnr, sector_mean, sectors), extra = draws[0], None
+    else:
+        cnr = float(np.mean([d[0] for d in draws]))
+        sector_mean = float(np.mean([d[1] for d in draws]))
+        sectors = np.mean([d[2] for d in draws], axis=0) if all(len(d[2]) for d in draws) else None
+        extra = {"cnr_n_draws": args.n_draws,
+                 "cnr_sector_mean_sd": float(np.std([d[1] for d in draws], ddof=1))}
 
     if np.isnan(cnr):
         print(f"[{args.config_name}] CNR = NaN ({elapsed:.1f} s)")
     else:
         print(f"[{args.config_name}] CNR sector-mean = {sector_mean:.4f}  "
-              f"(pooled {cnr:.4f})  ({elapsed:.1f} s, {args.iterations} ML-EM iter)")
+              f"(pooled {cnr:.4f})  ({elapsed:.1f} s, {args.iterations} ML-EM iter, "
+              f"{args.n_draws} draw(s))")
 
-    _write_cnr_to_csv(args.out_csv, args.config_name, cnr, sector_mean, sectors)
+    _write_cnr_to_csv(args.out_csv, args.config_name, cnr, sector_mean, sectors, extra)
 
 
 if __name__ == "__main__":

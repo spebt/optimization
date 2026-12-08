@@ -7,9 +7,11 @@ the search's results_summary_mobo.csv. The three distinct sets are those of arms
 r0 (= the 5-objective r0), r1 (= r4) and r2 (= r5).
 
 Fresh starts: 21 new Latin hypercube designs per search (make_lhs6d_seeds.py,
-one LHS seed per search), written to lhs_pending.csv for the launcher to
-evaluate before the search's controller starts. Set MOBO_RING2_MAX first so the
-designs respect the same box as the search.
+one LHS seed per search; --n_start for a test), written to lhs_pending.csv for
+the launcher to evaluate before the search's controller starts. Set
+MOBO_RING2_MAX, and MOBO_EXTRA_PARAMS for a stage 2 search, first so the designs
+respect the same box as the search. lhs_pending.csv always lists the three
+EXTRA_PARAMS after the six, at their built values when not searched.
 
 Refuses to touch a directory that already exists.
 
@@ -24,11 +26,14 @@ import sys
 
 import pandas as pd
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import mobo_agent as ma  # noqa: E402  (reads MOBO_RING2_MAX and MOBO_EXTRA_PARAMS)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 OPT = os.path.dirname(HERE)
 H2H = os.path.join(OPT, "..", "archive_backup", "h2h")
 WARM_SOURCES = ["results_h2h_2obj.csv", "results_h2h_2obj_r1.csv", "results_h2h_2obj_r2.csv"]
-PARAMS = ["aperture_diam_mm", "n_apertures", "n_det_ring1", "n_det_ring2", "d2_inner_mm", "d3_inner_mm"]
+PARAMS = ma.PARAM_NAMES[:6]
 
 
 def main():
@@ -38,9 +43,12 @@ def main():
     ap.add_argument("--fresh", type=int, default=9)
     ap.add_argument("--first_seed", type=int, default=10)
     ap.add_argument("--prefix", default="", help="Prepended to every search name")
+    ap.add_argument("--n_start", type=int, default=21, help="LHS designs per fresh search")
     a = ap.parse_args()
     if not os.environ.get("MOBO_RING2_MAX"):
         sys.exit("ERROR: set MOBO_RING2_MAX (e.g. 960) so fresh designs use the search's box")
+    if a.warm and ma.DIM > 6:
+        sys.exit("ERROR: the warm starts are 6-D designs; use fresh starts with MOBO_EXTRA_PARAMS")
 
     made = []
     for i, src in enumerate(WARM_SOURCES[:a.warm]):
@@ -60,12 +68,17 @@ def main():
         path = os.path.join(a.root, name)
         os.makedirs(path)
         out = os.path.join(path, "lhs_seeds.csv")
-        subprocess.run([sys.executable, os.path.join(OPT, "make_lhs6d_seeds.py"), "--n_seeds", "21",
-                        "--seed", str(seed), "--prefix", f"lhs6d_e{seed:02d}_", "--out", out],
+        subprocess.run([sys.executable, os.path.join(OPT, "make_lhs6d_seeds.py"), "--n_seeds", str(a.n_start),
+                        "--seed", str(seed), "--prefix", f"lhs{ma.DIM}d_e{seed:02d}_", "--out", out],
                        check=True, cwd=OPT, capture_output=True)
         seeds = pd.read_csv(out)
-        seeds[["config"] + PARAMS].to_csv(os.path.join(path, "lhs_pending.csv"), index=False)
-        made.append((name, f"21 LHS designs, seed {seed}, n_det_ring2 <= {seeds.n_det_ring2.max()}"))
+        for p, v in ma.EXTRA_PARAMS.items():         # fixed columns for run_node_searches.sh
+            if p not in seeds:
+                seeds[p] = v[2]
+        seeds[["config"] + PARAMS + list(ma.EXTRA_PARAMS)].to_csv(os.path.join(path, "lhs_pending.csv"),
+                                                                  index=False)
+        made.append((name, f"{a.n_start} LHS designs in {ma.DIM}-D, seed {seed}, "
+                           f"n_det_ring2 <= {seeds.n_det_ring2.max()}"))
 
     for name, what in made:
         print(f"{name}: {what}")
