@@ -1,0 +1,10 @@
+
+Inactive Modules:
+  1) DefaultModules
+
+job 270481 on betagg05 at Tue Dec  8 01:47:14 AM EST 2026, code da255881be9a63ec2875c608841e984c4bce386d+screen1+stage2+stage2b+head3d1b1db
+== fresh_s114__mobo_0094_ap0.2326_nap211_nd1_372_nd2_960_d2_410_d3_618_t1.93_c85.0_d1_230: 16 PPDF files, 2 property files, 2 mask files
+fresh_s114__mobo_0094_ap0.2326_nap211_nd1_372_nd2_960_d2_410_d3_618_t1.93_c85.0_d1_230 maps exit 0 at Tue Dec  8 01:47:36 AM EST 2026
+fresh_s114__mobo_0094_ap0.2326_nap211_nd1_372_nd2_960_d2_410_d3_618_t1.93_c85.0_d1_230 recon exit 0 at Tue Dec  8 01:47:52 AM EST 2026
+fresh_s114__mobo_0094_ap0.2326_nap211_nd CNR at 150: 4.793058, held-out run 4.793058, SAME
+270481            grace       test   00:00:39 

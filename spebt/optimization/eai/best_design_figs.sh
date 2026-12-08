@@ -8,6 +8,7 @@
 # folders are only read.
 #
 #   sbatch --qos=test --export=ALL,CODE=$P/code_da25588 best_design_figs.sh
+# Other designs: ROWS="name|work dir|ring-I count;..." and HELD=<their re-measure folder>.
 #
 #SBATCH --job-name=best_design_figs
 #SBATCH --account=su_ryao1_develop
@@ -17,6 +18,7 @@
 #SBATCH --exclusive
 #SBATCH --mem=0
 #SBATCH --time=01:00:00
+#SBATCH --no-requeue
 #SBATCH --output=/projects/su/ryao1/develop/oshah/best_design/job_%j.out
 
 set -uo pipefail
@@ -32,6 +34,8 @@ DESIGNS=(
   "step2a__nd2fine_960|$SCR/step2a/nd2fine_960|582"
   "fresh_s28__mobo_0068_ap0.2785_nap191_nd1_414_nd2_960_d2_402_d3_512|$SCR/node7/fresh_s28/mobo_0068_ap0.2785_nap191_nd1_414_nd2_960_d2_402_d3_512|414"
 )
+[ -n "${ROWS:-}" ] && IFS=';' read -r -a DESIGNS <<< "$ROWS"
+HELD=${HELD:-$P/remeasure_held}
 export SPEBT_VENV=${SPEBT_VENV:-$HOME/venvs/spebt-arm64}
 export CNR_CACHE_PPDFS=1 CUDA_VISIBLE_DEVICES="" HDF5_USE_FILE_LOCKING=FALSE MPLBACKEND=Agg
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=24
@@ -70,14 +74,13 @@ wait "${pids[@]}"
 cp "$W"/*.log "$OUT"/
 
 # iterate ITER of this run must score what the held-out re-measurement recorded
-python - "$OUT" "$P/remeasure_held" "$SEED" "$ITER" "$T_SEC" <<'EOF'
-import sys, pandas as pd
+python - "$OUT" "$HELD" "$SEED" "$ITER" "$T_SEC" "${DESIGNS[@]%%|*}" <<'EOF'
+import glob, sys, pandas as pd
 out, held, seed, it, t = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), float(sys.argv[5])
-for name in ("step2a__tmi_reference_000", "step2a__nd2fine_960",
-             "fresh_s28__mobo_0068_ap0.2785_nap191_nd1_414_nd2_960_d2_402_d3_512"):
+for name in sys.argv[6:]:
     try:
         a = pd.read_csv(f"{out}/dense_cnr_{name}.csv").set_index("iteration").cnr_sector_mean[it]
-        b = pd.read_csv(f"{held}/{name}/remeasure_N400_T{t:g}_seed{seed}/dense_cnr.csv"
+        b = pd.read_csv(glob.glob(f"{held}/{name}/remeasure_N*_T{t:g}_seed{seed}/dense_cnr.csv")[0]
                         ).set_index("iteration").cnr_sector_mean[it]
         print(f"{name[:40]:40s} CNR at {it}: {a:.6f}, held-out run {b:.6f}, {'SAME' if a == b else 'DIFFERENT'}")
     except Exception as e:
