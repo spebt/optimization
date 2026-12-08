@@ -1,0 +1,22 @@
+96 layouts, 480 runs; seeds per layout [np.int64(5)]
+
+Random placement (mean over layouts, 95% interval), change from uniform:
+  S: 4.8348 (4.8161 to 4.8536), layout SD 0.0445, n=24; uniform 4.9526, change -0.1178
+  H: 4.7258 (4.6936 to 4.7580), layout SD 0.0763, n=24; uniform 4.9477, change -0.2219
+  M: 4.6229 (4.5814 to 4.6643), layout SD 0.0982, n=24; uniform 4.6808, change -0.0579
+  B: 3.4949 (3.4751 to 3.5147), layout SD 0.0468, n=24; uniform 3.5728, change -0.0779
+
+Differences under random placement (Welch, 95% interval):
+  S-B: +1.3400 (+1.3134 to +1.3665), +38.3%, p = 1.1e-55: higher
+  H-B: +1.2309 (+1.1939 to +1.2678), +35.2%, p = 2.7e-41: higher
+  M-B: +1.1280 (+1.0828 to +1.1732), +32.3%, p = 7.3e-33: higher
+  S-M: +0.2120 (+0.1671 to +0.2568), +4.6%, p = 5.5e-11: higher
+  H-M: +0.1029 (+0.0517 to +0.1540), +2.2%, p = 0.00021: higher
+  S-H: +0.1091 (+0.0726 to +0.1456), +2.3%, p = 5.3e-07: higher
+
+Change from even spacing (Welch: 24 layout means against 40 even-spacing noise realizations, seeds 0-39; computed
+after the pre-registered report, which gave only the point change; even-spacing files in stage2/remeasure_sel and stage3/even_M):
+  S: even 4.9526 (n=40), random 4.8348, change -0.1178 (-0.1604 to -0.0752), -2.4%, p = 9e-07
+  H: even 4.9477 (n=40), random 4.7258, change -0.2220 (-0.2698 to -0.1741), -4.5%, p = 2.8e-13
+  M: even 4.6808 (n=40), random 4.6229, change -0.0579 (-0.1089 to -0.0069), -1.2%, p = 0.027
+  B: even 3.5728 (n=40), random 3.4949, change -0.0779 (-0.1050 to -0.0507), -2.2%, p = 3.6e-07

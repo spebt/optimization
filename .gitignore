@@ -73,3 +73,6 @@ spebt/optimization/*.png
 # --- Nsight Systems reports (large binaries; kept on OneDrive) ---
 *.nsys-rep
 *.sqlite
+
+# --- Reconstructions of the best design (20 MB each; regenerate with eai/best_design_figs.sh) ---
+spebt/optimization/eai/results/best_design/recon_*.npz

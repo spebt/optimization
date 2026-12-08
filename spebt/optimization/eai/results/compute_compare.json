@@ -1,0 +1,6 @@
+{
+  "eai": {"designs": 3864, "days": 2, "label": "2 days",
+          "source": "analyze_campaign.py (3,864 designs run on Empire AI); Empire AI sacct: 7 Grace node jobs 25 Oct 15:06 to 27 Oct 15:49, 308 node-hours; 350 node-hours with selection and test"},
+  "ccr": {"designs": 1020, "days": 35, "label": "~5 weeks",
+          "source": "archive_backup: main search + 10 head-to-head searches, 1,020 distinct designs with CNR; dates from the code history (6-D campaign 29 Jul, head-to-head 6 to 12 Aug, audit 2 Sep 2026) and the 26 Aug quota failure; CCR sacct unavailable on 24 Nov (maintenance), to be confirmed"}
+}

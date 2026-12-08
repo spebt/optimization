@@ -1,0 +1,18 @@
+
+Inactive Modules:
+  1) DefaultModules
+
+job 216358 on betagg16 at Tue Nov 24 11:32:27 AM EST 2026, code da255881be9a63ec2875c608841e984c4bce386d
+== step2a__tmi_reference_000: 16 PPDF files, 2 property files, 2 mask files
+== step2a__nd2fine_960: 16 PPDF files, 2 property files, 2 mask files
+== fresh_s28__mobo_0068_ap0.2785_nap191_nd1_414_nd2_960_d2_402_d3_512: 16 PPDF files, 2 property files, 2 mask files
+fresh_s28__mobo_0068_ap0.2785_nap191_nd1_414_nd2_960_d2_402_d3_512 maps exit 0 at Tue Nov 24 11:32:52 AM EST 2026
+step2a__tmi_reference_000 maps exit 0 at Tue Nov 24 11:32:53 AM EST 2026
+step2a__nd2fine_960 maps exit 0 at Tue Nov 24 11:32:53 AM EST 2026
+fresh_s28__mobo_0068_ap0.2785_nap191_nd1_414_nd2_960_d2_402_d3_512 recon exit 0 at Tue Nov 24 11:33:17 AM EST 2026
+step2a__tmi_reference_000 recon exit 0 at Tue Nov 24 11:33:18 AM EST 2026
+step2a__nd2fine_960 recon exit 0 at Tue Nov 24 11:33:23 AM EST 2026
+step2a__tmi_reference_000                CNR at 150: 3.496236, held-out run 3.496236, SAME
+step2a__nd2fine_960                      CNR at 150: 4.606404, held-out run 4.606404, SAME
+fresh_s28__mobo_0068_ap0.2785_nap191_nd1 CNR at 150: 5.048996, held-out run 5.048996, SAME
+216358            grace       test   00:00:58 
