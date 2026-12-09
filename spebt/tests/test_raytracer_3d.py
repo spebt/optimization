@@ -149,3 +149,18 @@ def test_crystal_ppdf_runs_end_to_end(scanner):
     z = torch.tensor([-2.0, 0.0, 2.0])
     p = r3.ppdf_3d_crystal(0, geom, fov, z, holes, radius, R_SHELL)
     assert p.shape == (r3.N_DOI, 3 * 100) and torch.isfinite(p).all() and (p >= 0).all() and p.max() > 0
+
+
+def test_axial_quadrature_converges(scanner):
+    """Default nodes (2 coarse, 32 fine in the bins the hole window overlaps) against a converged reference
+    (8, 256): every bin within 1% of the crystal's largest value, in each ring."""
+    (plate_v, cryst_v, plate_e, cryst_e), holes, radius, _ = scanner
+    corners = torch.tensor([[[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]]])
+    pa = torch.tensor([[0.0, 0.0], [2.1, -1.3], [-3.0, 2.5]])
+    z = torch.tensor([-2.9, -0.7, 1.5, 2.9])
+    for c in CRYSTALS:
+        pl, cr = reduced_edges_2d_local(0, c, corners, plate_v, plate_e, cryst_v, cryst_e)
+        got = r3.ppdf_3d_local(pa, z, cryst_v[c], pl, cr, holes, radius, R_SHELL)
+        ref = r3.ppdf_3d_local(pa, z, cryst_v[c], pl, cr, holes, radius, R_SHELL, n_coarse=8, n_fine=256)
+        assert ref.max() > 0
+        assert float((got - ref).abs().max() / ref.max()) < 0.01

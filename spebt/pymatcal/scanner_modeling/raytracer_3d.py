@@ -132,25 +132,35 @@ def tungsten_pinhole(pa: Tensor, dxy: Tensor, z_vox: Tensor, dz: Tensor, holes: 
 
 def axial_nodes(z_vox: Tensor, t_in: Tensor, t_out: Tensor, hole_radius: float, n_coarse: int, n_fine: int,
                 length: float = SCINT_AXIAL_MM, n_doi: int = N_DOI):
-    """Integration nodes and weights in z' (each (P, S, Z, n_doi * (2 n_coarse + n_fine)), bin-major).
+    """Integration nodes, weights and axial bin indices in z' (each (P, S, Z, K)).
     Each bin [b_lo, b_hi] is split at the window [lo, hi] of z' whose rays reach |z| <= hole_radius at
-    some point of the wall (t_in <= t <= t_out along the ray): n_fine midpoints inside it, n_coarse in
-    each part outside it."""
+    some point of the wall (t_in <= t <= t_out along the ray): n_coarse midpoints in each part outside
+    it, and n_fine inside it. Fine nodes go only to the bins the window overlaps (1 to 4 of the 10),
+    up to the most any (pixel, sub-element, plane) of the batch needs."""
     z = z_vox.view(1, 1, -1)
     ti, to = t_in.unsqueeze(-1), t_out.unsqueeze(-1)                                    # (P, S, 1)
     lo = z + torch.minimum((-hole_radius - z) / ti, (-hole_radius - z) / to)            # (P, S, Z)
     hi = z + torch.maximum((hole_radius - z) / ti, (hole_radius - z) / to)
-    edges = -length / 2 + torch.arange(n_doi + 1, dtype=F64) * (length / n_doi)
+    bw = length / n_doi
+    edges = -length / 2 + torch.arange(n_doi + 1, dtype=F64) * bw
     b_lo, b_hi = edges[:-1], edges[1:]                                                  # (B,)
     w_lo = torch.minimum(torch.maximum(lo.unsqueeze(-1), b_lo), b_hi)                   # (P, S, Z, B)
     w_hi = torch.minimum(torch.maximum(hi.unsqueeze(-1), w_lo), b_hi)
-    nodes, weights = [], []
-    for a, b, n in ((b_lo.expand_as(w_lo), w_lo, n_coarse), (w_lo, w_hi, n_fine), (w_hi, b_hi.expand_as(w_hi), n_coarse)):
+    first, last = (((x + length / 2) / bw).floor().clamp(0, n_doi - 1).long() for x in (lo, hi))
+    slots = first.unsqueeze(-1) + torch.arange(int((last - first).max()) + 1)          # (P, S, Z, M)
+    inside = slots <= last.unsqueeze(-1)
+    slots = slots.clamp(max=n_doi - 1)
+    f_lo = w_lo.gather(-1, slots)
+    f_hi = torch.where(inside, w_hi.gather(-1, slots), f_lo)                             # empty past `last`
+    every = torch.arange(n_doi).expand_as(w_lo)
+    nodes, weights, bins = [], [], []
+    for a, b, idx, n in ((b_lo.expand_as(w_lo), w_lo, every, n_coarse), (f_lo, f_hi, slots, n_fine),
+                         (w_hi, b_hi.expand_as(w_hi), every, n_coarse)):
         frac = (torch.arange(n, dtype=F64) + 0.5) / n
-        nodes.append(a.unsqueeze(-1) + (b - a).unsqueeze(-1) * frac)
-        weights.append(((b - a) / n).unsqueeze(-1).expand(*a.shape, n))
-    shape = (*w_lo.shape[:3], -1)
-    return torch.cat(nodes, dim=-1).reshape(shape), torch.cat(weights, dim=-1).reshape(shape)
+        nodes.append((a.unsqueeze(-1) + (b - a).unsqueeze(-1) * frac).flatten(-2))
+        weights.append(((b - a) / n).unsqueeze(-1).expand(*a.shape, n).flatten(-2))
+        bins.append(idx.unsqueeze(-1).expand(*a.shape, n).flatten(-2))
+    return torch.cat(nodes, dim=-1), torch.cat(weights, dim=-1), torch.cat(bins, dim=-1)
 
 
 def ppdf_3d_nodes(lengths: dict, pa: Tensor, z_vox: Tensor, zp: Tensor, w: Tensor, crystal_vertices: Tensor,
@@ -189,10 +199,11 @@ def ppdf_3d_local(pa: Tensor, z_vox: Tensor, crystal_vertices: Tensor, plate_edg
     pa64 = pa.to(F64)
     dxy = lengths["centroids"].to(F64).unsqueeze(0) - pa64.unsqueeze(1)
     t_in, t_out = (_circle_exit(pa64, dxy, r) for r in r_shell)
-    zp, w = axial_nodes(z_vox.to(F64), t_in, t_out, hole_radius, n_coarse, n_fine)
+    zp, w, bins = axial_nodes(z_vox.to(F64), t_in, t_out, hole_radius, n_coarse, n_fine)
     val = ppdf_3d_nodes(lengths, pa, z_vox, zp, w, crystal_vertices, holes, hole_radius, r_shell, mode, mu,
-                        crystal_subs).sum(dim=1)                                          # (P, Z, K)
-    return val.view(*val.shape[:2], N_DOI, -1).sum(-1)
+                        crystal_subs)                                                     # (P, S, Z, K)
+    out = torch.zeros(*val.shape[:3], N_DOI, dtype=val.dtype).scatter_add_(-1, bins, val)
+    return out.sum(dim=1)
 
 
 def ppdf_3d_crystal(crystal_idx: int, geometry: tuple, fov_dict: dict, z_vox: Tensor, holes: Tensor,
