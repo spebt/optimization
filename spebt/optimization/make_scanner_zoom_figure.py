@@ -23,6 +23,8 @@ diameters), grey what is fixed. Text is 12 pt, 11.5 pt inside the inset circles;
 
 Usage:
   python make_scanner_zoom_figure.py [--out PATH] [--layers]
+  python make_scanner_zoom_figure.py --paper --out PATH    (arXiv draft: the nine searched parameters,
+      Arial; also the collimator and ring I diameters in coral and the wall thickness in blue)
 
 --layers leaves PATH alone and writes the slide-8 click-build layers beside it:
 <stem>_l1_scanner.png (the drawing, ring numerals, Ø key, scale bar) and <stem>_l2_zooms.png
@@ -85,6 +87,8 @@ A_CEN, B_CEN = (590.0, 1502.0), (1478.0, 1502.0)
 M_A, M_B = 80, 24                          # magnification relative to the main view
 SLIDE_TEXT_CORNER = (1700, 720)            # keep x > 1700, y < 720 empty (slide text)
 LAYERS = ("scanner", "zooms")              # slide-8 click-build layers, bottom first
+PAPER = False                              # --paper: nine searched parameters (stage 2)
+RING1_DEG = -24.0                          # --paper: direction of the ring I diameter
 
 
 def wedge(r0, r1, a, b):
@@ -99,24 +103,21 @@ def check_generator():
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "add_argument":
             for kw in node.keywords:
-                if kw.arg == "default":
-                    args[node.args[0].value] = ast.literal_eval(kw.value)
+                if kw.arg == "default" and isinstance(kw.value, ast.Constant):   # not the seed's getenv
+                    args[node.args[0].value] = kw.value.value
         if (isinstance(node, ast.Assign) and len(node.targets) == 1
                 and isinstance(node.targets[0], ast.Name)):
             assigns[node.targets[0].id] = node.value
     want = {"--aperture_diam": AP_D, "--n_apertures": N_AP, "--scint_radial_mm": H_R,
             "--ring_thickness": COL_T, "--n_det_ring1": N_CRYST[0],
-            "--n_det_ring2": N_CRYST[1], "--d2_inner": D_INNER[1], "--d3_inner": D_INNER[2]}
-    lit = {"RING_INNER_DIAM_MM": COL_D_IN, "FOV_DIAMETER_MM": FOV_D,
-           "D1_INNER_MM": D_INNER[0], "D4_INNER_MM": D_INNER[3],
-           "SCINT_TANGENT_MM": W_T, "INTRA_GAP_MM": GAP_IN}
+            "--n_det_ring2": N_CRYST[1], "--d2_inner": D_INNER[1], "--d3_inner": D_INNER[2],
+            # options since the Nov 2026 hardware screen (stage 1), defaults = the built system
+            "--n_det_ring3": N_CRYST[2], "--n_det_ring4": N_CRYST[3], "--d1_inner": D_INNER[0],
+            "--d4_inner": D_INNER[3], "--coll_inner_diam": COL_D_IN}
+    lit = {"FOV_DIAMETER_MM": FOV_D, "SCINT_TANGENT_MM": W_T, "INTRA_GAP_MM": GAP_IN}
     bad = [f"{k}: generator {args.get(k)} vs {v}" for k, v in want.items() if args.get(k) != v]
     bad += [f"{k}: generator {ast.literal_eval(assigns[k])} vs {v}" for k, v in lit.items()
             if ast.literal_eval(assigns[k]) != v]
-    rings34 = [eval(compile(ast.Expression(e), "<gen>", "eval"), {})   # literal products
-               for e in assigns["DETS_PER_RING"].elts[2:]]
-    if rings34 != N_CRYST[2:]:
-        bad.append(f"rings III, IV crystals: generator {rings34} vs {N_CRYST[2:]}")
     if bad:
         raise SystemExit("ERROR: figure constants differ from the generator:\n  " + "\n  ".join(bad))
 
@@ -149,7 +150,7 @@ def ang_pt(r, deg):
 
 class Figure:
     def __init__(self):
-        plt.rcParams["font.family"] = "Helvetica Neue"
+        plt.rcParams["font.family"] = "Arial" if PAPER else "Helvetica Neue"
         self.fig = plt.figure(figsize=(WPX / DPI, HPX / DPI), dpi=DPI)
         self.ax = ax = self.fig.add_axes([0, 0, 1, 1])
         ax.set_xlim(0, WPX); ax.set_ylim(HPX, 0); ax.axis("off")
@@ -301,7 +302,7 @@ def build(out_path, layers=False):
     ax.add_collection(PolyCollection(P(walls), facecolor=TUNG, edgecolor=TUNG, lw=0.25, zorder=2))
 
     # searched inner diameters, end to end through the centre, arrowheads on the inner surface
-    for k, deg in CORAL_DEG.items():
+    for k, deg in (CORAL_DEG | {0: RING1_DEG} if PAPER else CORAL_DEG).items():
         r = D_INNER[k] / 2
         dim(ax, P(ang_pt(r, deg + 180)), P(ang_pt(r, deg)), CORAL, lw=1.6, z=5, L=17, Wd=6)
 
@@ -391,9 +392,15 @@ def build(out_path, layers=False):
     B.finish()
 
     # captions with the magnification
-    F.runs(ax, A_CEN[0], A_CEN[1] + R_IN + 12,
-           [("(a) collimator ring, ", INK, "normal"), (f"Ø{COL_D_IN} mm", GREY, "normal"),
-            (f", {M_A}×", INK, "normal")], va="top")
+    if PAPER:                                # the collimator diameter and wall thickness are searched
+        F.runs(ax, A_CEN[0], A_CEN[1] + R_IN + 12, [(f"(a) collimator ring, {M_A}×", INK, "normal")], va="top")
+        F.runs(ax, A_CEN[0], A_CEN[1] + R_IN + 74,
+               [(f"Ø{COL_D_IN} mm", CORAL, "normal"), (", ", INK, "normal"),
+                (f"{COL_T} mm thick", UBB, "normal")], va="top")
+    else:
+        F.runs(ax, A_CEN[0], A_CEN[1] + R_IN + 12,
+               [("(a) collimator ring, ", INK, "normal"), (f"Ø{COL_D_IN} mm", GREY, "normal"),
+                (f", {M_A}×", INK, "normal")], va="top")
     F.runs(ax, B_CEN[0], B_CEN[1] + R_IN + 12,
            [("(b) detector ring I, ", INK, "normal"), (f"{M_B}×", INK, "normal")], va="top")
     F.layer(None)
@@ -510,7 +517,12 @@ def main():
     ap.add_argument("--out", default=str(DEFAULT_OUT))
     ap.add_argument("--layers", action="store_true",
                     help="write the click-build layers beside --out instead of --out itself")
+    ap.add_argument("--paper", action="store_true", help="arXiv version: nine searched parameters, Arial")
     args = ap.parse_args(); out = args.out
+    if args.paper:
+        global PAPER, HPX
+        assert not args.layers and out != str(DEFAULT_OUT), "--paper writes its own file, without layers"
+        PAPER, HPX = True, 2070                  # one more caption line
     problems, f = build(out, args.layers)
     if args.layers:
         mx, mean, n8 = f["stack"]
