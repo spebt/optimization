@@ -57,7 +57,7 @@ def main():
     out = os.path.join(a.output_dir, f"position_{a.layout_idx:03d}_ppdfs3d_t8_{a.pose_idx:02d}_"
                                      f"v{a.voxel_mm:g}_c{start}-{stop}.hdf5")
     t0 = time.time()
-    with h5py.File(out, "w") as h:
+    with h5py.File(out + ".part", "w") as h:
         h.attrs.update(dict(layout_idx=a.layout_idx, layouts_md5=md5, pose_idx=a.pose_idx, dx_mm=dx, dy_mm=dy,
                             voxel_mm=a.voxel_mm, n_xy=n_xy, n_z=n_z, fov_xy_mm=FOV_XY_MM, fov_z_mm=FOV_Z_MM,
                             n_doi=r3.N_DOI, scint_axial_mm=r3.SCINT_AXIAL_MM, n_fine=a.n_fine, n_coarse=a.n_coarse, mode=a.mode,
@@ -71,6 +71,7 @@ def main():
                 a.n_fine).numpy()
             if (k + 1) % 50 == 0:
                 print(f"  {k + 1}/{stop - start} crystals, {time.time() - t0:.0f} s", flush=True)
+    os.replace(out + ".part", out)                       # only finished files get the final name
     print(f"wrote {out} in {time.time() - t0:.1f} s")
 
 

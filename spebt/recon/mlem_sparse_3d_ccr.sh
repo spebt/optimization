@@ -1,0 +1,22 @@
+#!/bin/bash
+# 3D sparse ML-EM (mlem_sparse_3d.py) on one CCR GPU, A100 40 GB or H100.
+#   sbatch --output=$D/logs/mlem3d_%j.out --dependency=afterok:<matrix array> mlem_sparse_3d_ccr.sh
+# with D, PPDF_DIR, OUT exported; extra arguments for the script in ARGS.
+#SBATCH --job-name=mlem3d
+#SBATCH --partition=general-compute
+#SBATCH --qos=general-compute
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --gpus-per-node=1
+#SBATCH --constraint="A100|H100"
+#SBATCH --mem=32G
+#SBATCH --time=04:00:00
+#SBATCH --no-requeue
+set -euo pipefail
+: "${D:?}" "${PPDF_DIR:?}" "${OUT:?}"
+PY=${SPEBT_VENV:-$HOME/spebt-venv}/bin/python
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+SECONDS=0
+"$PY" "$D/code/recon/mlem_sparse_3d.py" --ppdf_dir "$PPDF_DIR" --out "$OUT" ${ARGS:-}
+echo "done in $SECONDS s"
