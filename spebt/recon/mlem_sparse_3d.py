@@ -79,6 +79,9 @@ def main():
     ap.add_argument("--e_bg", type=float, default=2.0)
     ap.add_argument("--rod_half_mm", type=float, default=2.0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--data", choices=["dense", "sparse"], default="dense",
+                    help="project the phantom with the full dense matrix (default) or the sparse model itself")
+    ap.add_argument("--no_noise", action="store_true", help="reconstruct the expected counts, without Poisson noise")
     ap.add_argument("--save_every", type=int, default=50)
     a = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -100,8 +103,8 @@ def main():
             assert int(h.attrs["n_xy"]) == n_xy and int(h.attrs["n_z"]) == n_z
             d = torch.from_numpy(h["ppdfs"][:]).to(dev)
         assert d.shape[1] == n_vox
-        y_true.append(d @ x_true)
         keep = (d > 0) & (d >= a.rel * d.amax(dim=1, keepdim=True))
+        y_true.append(d @ x_true if a.data == "dense" else (d * keep) @ x_true)
         r, c = keep.nonzero(as_tuple=True)
         v = d[r, c]
         assert d.shape[0] < 2 ** 15
@@ -118,10 +121,10 @@ def main():
     x_true *= scale
     y_true = [y * scale for y in y_true]
     gen = torch.Generator(device=dev).manual_seed(a.seed)
-    ys = [torch.poisson(y, generator=gen) for y in y_true]
+    ys = y_true if a.no_noise else [torch.poisson(y, generator=gen) for y in y_true]
     counts = float(sum(float(y.sum()) for y in ys))
     print(f"sparse model: {nnz:,} of {n_rows * n_vox:,} entries ({nnz / (n_rows * n_vox):.2%}), "
-          f"{kept / total:.2%} of the matrix sum, {nnz * 10 / 1e9:.1f} GB; data {counts:,.0f} counts", flush=True)
+          f"{kept / total:.2%} of the matrix sum, {nnz * 10 / 1e9:.1f} GB; data ({a.data} matrix, {'no noise' if a.no_noise else 'Poisson'}) {counts:,.0f} counts", flush=True)
 
     # ---- ML-EM with the sparse model
     sens = torch.zeros(n_vox, device=dev)
@@ -152,6 +155,7 @@ def main():
                         times=np.array(times), nnz=nnz, n_rows=n_rows, n_vox=n_vox, kept_sum_fraction=kept / total,
                         counts=counts, rel=a.rel, activity_scale=scale, seed=a.seed, voxel_mm=voxel, load_s=t_load,
                         device=str(torch.cuda.get_device_name() if dev.type == "cuda" else dev),
+                        data=a.data, no_noise=a.no_noise, sens=sens.view(int(n_z), int(n_xy), int(n_xy)).cpu().numpy(),
                         gpu_peak_gb=(torch.cuda.max_memory_allocated() / 1e9 if dev.type == "cuda" else 0.0), **snaps)
     print(f"saved {a.out}; load {t_load:.0f} s, ML-EM {sum(times):.1f} s", flush=True)
 
