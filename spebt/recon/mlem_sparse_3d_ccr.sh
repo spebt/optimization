@@ -16,7 +16,9 @@
 set -euo pipefail
 : "${D:?}" "${PPDF_DIR:?}" "${OUT:?}"
 PY=${SPEBT_VENV:-$HOME/spebt-venv}/bin/python
-nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+# job 27081087 got an A100 but torch 2.13+cu130 could not use it and ran on 4 CPUs: stop instead
+"$PY" -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else f'torch {torch.__version__} cannot use this GPU')"
 SECONDS=0
 "$PY" "$D/code/recon/mlem_sparse_3d.py" --ppdf_dir "$PPDF_DIR" --out "$OUT" ${ARGS:-}
 echo "done in $SECONDS s"
