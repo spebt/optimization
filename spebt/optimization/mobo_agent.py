@@ -133,6 +133,9 @@ EXTRA_PARAMS = {
     "ring_thickness_mm": (1.5, 4.0, 2.5, "RING_THICKNESS_MM"),
     "coll_inner_diam_mm": (55.0, 85.0, 67.5, "COLL_INNER_DIAM"),
     "d1_inner_mm": (230.0, 330.0, 260.0, "D1_INNER"),
+    # Dec 2026 stage 4: ring 4's diameter, so ring 3 can move past 618 mm (35% of the stage 2
+    # top designs sat there). 480 keeps its fixed 1200 crystals packable.
+    "d4_inner_mm": (480.0, 800.0, 650.0, "D4_INNER"),
 }
 _extra = [s.strip() for s in os.environ.get("MOBO_EXTRA_PARAMS", "").split(",") if s.strip()]
 if any(s not in EXTRA_PARAMS for s in _extra) or len(set(_extra)) != len(_extra):
@@ -143,6 +146,19 @@ for _p in _extra:
     BOUNDS_MIN.append(EXTRA_PARAMS[_p][0])
     BOUNDS_MAX.append(EXTRA_PARAMS[_p][1])
 DIM = len(PARAM_NAMES)
+
+# MOBO_BOUNDS=name:low:high,... replaces those parameters' bounds (Dec 2026 stage 4: the stage 2
+# best designs sat on the edges of the box). Unset keeps every bound above, and so every
+# earlier search's proposals.
+for _item in [s for s in os.environ.get("MOBO_BOUNDS", "").split(",") if s.strip()]:
+    try:
+        _n, _lo, _hi = (t.strip() for t in _item.split(":"))
+        _i, _lo, _hi = PARAM_NAMES.index(_n), float(_lo), float(_hi)
+    except ValueError:
+        raise SystemExit(f"\nMOBO_BOUNDS item '{_item}' is not name:low:high for one of {PARAM_NAMES}\n")
+    if not _lo < _hi:
+        raise SystemExit(f"\nMOBO_BOUNDS item '{_item}' has low >= high\n")
+    BOUNDS_MIN[_i], BOUNDS_MAX[_i] = _lo, _hi
 
 
 def hardware(x):
@@ -218,7 +234,7 @@ def _ring_radial_span(inner_diam_mm):
     return r_in, r_in + SCINT_RADIAL_MM
 
 
-def is_ring_ordering_ok(d2_inner, d3_inner, d1_inner=D1_INNER_MM):
+def is_ring_ordering_ok(d2_inner, d3_inner, d1_inner=D1_INNER_MM, d4_inner=D4_INNER_MM):
     """Check the rings are ordered with MIN_RING_GAP_MM of RADIAL clearance.
 
     This compares radial spans, not inner diameters. The earlier version tested
@@ -235,7 +251,7 @@ def is_ring_ordering_ok(d2_inner, d3_inner, d1_inner=D1_INNER_MM):
     r1_out = _ring_radial_span(d1_inner)[1]
     r2_in, r2_out = _ring_radial_span(d2_inner)
     r3_in, r3_out = _ring_radial_span(d3_inner)
-    r4_in = _ring_radial_span(D4_INNER_MM)[0]
+    r4_in = _ring_radial_span(d4_inner)[0]
     return (
         r2_in - r1_out >= MIN_RING_GAP_MM
         and r3_in - r2_out >= MIN_RING_GAP_MM
@@ -249,7 +265,7 @@ def max_crystals_on_ring(inner_diam_mm):
     return 4.0 * math.pi * r_center / CELL_SPAN_MM
 
 
-def is_ring_packing_ok(n_det1, n_det2, d2_inner, d3_inner, d1_inner=D1_INNER_MM):
+def is_ring_packing_ok(n_det1, n_det2, d2_inner, d3_inner, d1_inner=D1_INNER_MM, d4_inner=D4_INNER_MM):
     """Check every ring's crystals fit at its diameter.
 
     Ring 1 at its built 260 mm caps n_det_ring1 at ~663 -- the reason the
@@ -262,8 +278,15 @@ def is_ring_packing_ok(n_det1, n_det2, d2_inner, d3_inner, d1_inner=D1_INNER_MM)
         n_det1 < max_crystals_on_ring(d1_inner)
         and n_det2 < max_crystals_on_ring(d2_inner)
         and N_DET_RING3 < max_crystals_on_ring(d3_inner)
-        and N_DET_RING4 < max_crystals_on_ring(D4_INNER_MM)
+        and N_DET_RING4 < max_crystals_on_ring(d4_inner)
     )
+
+
+def is_collimator_clear(coll_inner_diam_mm, ring_thickness_mm, d1_inner):
+    """Ring 1 at least MIN_RING_GAP_MM outside the collimator's outer surface. Never binding in
+    the stage 2 box (68 mm of clearance at worst); a 120 mm collimator inside a 150 mm ring 1 is
+    not, and the geometry generator does not check it."""
+    return d1_inner / 2.0 - (coll_inner_diam_mm / 2.0 + ring_thickness_mm) >= MIN_RING_GAP_MM
 
 
 def report_out_of_bounds(train_x) -> int:
@@ -293,20 +316,23 @@ def is_feasible_full(diam, n_ap, n_det1, n_det2, d2_inner, d3_inner, *extra):
     hw = hardware((diam, n_ap, n_det1, n_det2, d2_inner, d3_inner, *extra))
     return (
         is_feasible(diam, n_ap, hw["coll_inner_diam_mm"], hw["ring_thickness_mm"])
-        and is_ring_ordering_ok(d2_inner, d3_inner, hw["d1_inner_mm"])
-        and is_ring_packing_ok(n_det1, n_det2, d2_inner, d3_inner, hw["d1_inner_mm"])
+        and is_collimator_clear(hw["coll_inner_diam_mm"], hw["ring_thickness_mm"], hw["d1_inner_mm"])
+        and is_ring_ordering_ok(d2_inner, d3_inner, hw["d1_inner_mm"], hw["d4_inner_mm"])
+        and is_ring_packing_ok(n_det1, n_det2, d2_inner, d3_inner, hw["d1_inner_mm"], hw["d4_inner_mm"])
     )
 
 
 def rings_ok_rows(df):
     """Boolean Series: does each archive row's ring layout satisfy the clearance rule?
-    Rows without d2/d3 pass; a missing d1_inner_mm means the built 260 mm."""
+    Rows without d2/d3 pass; a missing d1_inner_mm or d4_inner_mm means the built 260 or 650 mm."""
     if not {"d2_inner_mm", "d3_inner_mm"}.issubset(df.columns):
         return pd.Series(True, index=df.index)
     d1 = df["d1_inner_mm"].fillna(D1_INNER_MM) if "d1_inner_mm" in df.columns \
         else pd.Series(D1_INNER_MM, index=df.index)
-    return pd.Series([pd.isna(a) or pd.isna(b) or is_ring_ordering_ok(a, b, c)
-                      for a, b, c in zip(df["d2_inner_mm"], df["d3_inner_mm"], d1)], index=df.index)
+    d4 = df["d4_inner_mm"].fillna(D4_INNER_MM) if "d4_inner_mm" in df.columns \
+        else pd.Series(D4_INNER_MM, index=df.index)
+    return pd.Series([pd.isna(a) or pd.isna(b) or is_ring_ordering_ok(a, b, c, e)
+                      for a, b, c, e in zip(df["d2_inner_mm"], df["d3_inner_mm"], d1, d4)], index=df.index)
 
 
 # --- Objective columns (as they appear in the CSV) ---
@@ -828,10 +854,13 @@ def get_next_candidate(results_csv: str):
         # built.
         ordering_ok = (((d3 - d2) >= MIN_DIAM_SEPARATION_MM)
                        & ((d2 - hw["d1_inner_mm"]) >= MIN_DIAM_SEPARATION_MM)
-                       & ((D4_INNER_MM - d3) >= MIN_DIAM_SEPARATION_MM))
+                       & ((hw["d4_inner_mm"] - d3) >= MIN_DIAM_SEPARATION_MM)
+                       & (hw["d1_inner_mm"] / 2.0 - hw["coll_inner_diam_mm"] / 2.0 - hw["ring_thickness_mm"]
+                          >= MIN_RING_GAP_MM))
 
         cap = lambda d: 4.0 * math.pi * (d / 2.0 + SCINT_RADIAL_MM / 2.0) / CELL_SPAN_MM
-        packing_ok = (n_det2 < cap(d2)) & (n_det1 < cap(hw["d1_inner_mm"])) & (N_DET_RING3 < cap(d3))
+        packing_ok = ((n_det2 < cap(d2)) & (n_det1 < cap(hw["d1_inner_mm"])) & (N_DET_RING3 < cap(d3))
+                      & (N_DET_RING4 < cap(hw["d4_inner_mm"])))
 
         return aperture_ok & ordering_ok & packing_ok
 
@@ -882,8 +911,22 @@ def get_next_candidate(results_csv: str):
     def _set_extra(p, v):
         next_extra[PARAM_NAMES.index(p) - 6] = v
 
+    def _lo(p):
+        return BOUNDS_MIN[PARAM_NAMES.index(p)]
+
     # Final feasibility check (belt and suspenders)
-    coll, thick, d1 = _hw()["coll_inner_diam_mm"], _hw()["ring_thickness_mm"], _hw()["d1_inner_mm"]
+    coll, thick, d1, d4 = (_hw()[p] for p in ("coll_inner_diam_mm", "ring_thickness_mm", "d1_inner_mm",
+                                               "d4_inner_mm"))
+    if not is_collimator_clear(coll, thick, d1):
+        # Only reachable with the stage 4 box. Shrink a searched collimator, else push ring 1 out.
+        need = 2.0 * (MIN_RING_GAP_MM + thick) + 1e-6
+        if "coll_inner_diam_mm" in PARAM_NAMES and d1 - need >= _lo("coll_inner_diam_mm"):
+            coll = d1 - need
+            _set_extra("coll_inner_diam_mm", coll)
+        elif "d1_inner_mm" in PARAM_NAMES:
+            d1 = coll + need
+            _set_extra("d1_inner_mm", d1)
+        logger.warning(f"Ring 1 too close to the collimator; now collimator {coll:.1f} mm, ring 1 {d1:.1f} mm")
     if not is_feasible(next_diam, next_n_ap, coll, thick):
         logger.warning(f"Candidate infeasible (d={next_diam:.4f}, n={next_n_ap}), clamping aperture_diam")
         if next_n_ap > max_apertures(coll, thick):
@@ -894,17 +937,27 @@ def get_next_candidate(results_csv: str):
                         / next_n_ap - 0.01)
     def _shrink_ring1():
         """A searched ring 1 too close to ring 2: pull ring 1 in (1 um inside the rule)."""
-        new = max(EXTRA_PARAMS["d1_inner_mm"][0], next_d2 - MIN_DIAM_SEPARATION_MM - 1e-6)
+        new = max(_lo("d1_inner_mm"), next_d2 - MIN_DIAM_SEPARATION_MM - 1e-6)
         logger.warning(f"Ring 1 too close to ring 2 (d1={d1:.1f}, d2={next_d2:.1f}); d1 set to {new:.1f}")
         _set_extra("d1_inner_mm", new)
         return new
 
+    def _grow_ring4():
+        """A searched ring 4 too close to ring 3: push ring 4 out (1 um outside the rule)."""
+        new = min(BOUNDS_MAX[PARAM_NAMES.index("d4_inner_mm")], next_d3 + MIN_DIAM_SEPARATION_MM + 1e-6)
+        logger.warning(f"Ring 4 too close to ring 3 (d3={next_d3:.1f}, d4={d4:.1f}); d4 set to {new:.1f}")
+        _set_extra("d4_inner_mm", new)
+        return new
+
+    if "d4_inner_mm" in PARAM_NAMES and d4 - next_d3 < MIN_DIAM_SEPARATION_MM:
+        d4 = _grow_ring4()
+
     # Only a searched ring 1 can clash with ring 2 (its 292 mm floor clears 260 mm),
     # so with the 6-D vector this is skipped and the repair below is the old one.
-    if "d1_inner_mm" in PARAM_NAMES and not is_ring_ordering_ok(next_d2, next_d3, d1) \
-            and is_ring_ordering_ok(next_d2, next_d3, EXTRA_PARAMS["d1_inner_mm"][0]):
+    if "d1_inner_mm" in PARAM_NAMES and not is_ring_ordering_ok(next_d2, next_d3, d1, d4) \
+            and is_ring_ordering_ok(next_d2, next_d3, _lo("d1_inner_mm"), d4):
         d1 = _shrink_ring1()
-    if not is_ring_ordering_ok(next_d2, next_d3, d1):
+    if not is_ring_ordering_ok(next_d2, next_d3, d1, d4):
         # Repair by separating the diameters enough to clear ring 2's depth, then
         # pulling d2 in if d3 has hit its bound. The previous version used
         # MIN_RING_GAP_MM as a diameter offset, so for d2=540 it produced
@@ -917,15 +970,19 @@ def get_next_candidate(results_csv: str):
         logger.warning(f"Candidate violated ring clearance "
                        f"(d2={before[0]:.1f}, d3={before[1]:.1f}); "
                        f"repaired to d2={next_d2:.1f}, d3={next_d3:.1f}")
-        if "d1_inner_mm" in PARAM_NAMES and not is_ring_ordering_ok(next_d2, next_d3, d1):
+        if "d1_inner_mm" in PARAM_NAMES and not is_ring_ordering_ok(next_d2, next_d3, d1, d4):
             d1 = _shrink_ring1()        # ring 2 may have moved in
-        if not is_ring_ordering_ok(next_d2, next_d3, d1):
+        if "d4_inner_mm" in PARAM_NAMES and d4 - next_d3 < MIN_DIAM_SEPARATION_MM:
+            d4 = _grow_ring4()          # ring 3 may have moved out
+        if not is_ring_ordering_ok(next_d2, next_d3, d1, d4):
             # Repair cannot succeed from every starting point. Falling back to
             # the legacy layout is better than emitting a design the pipeline
             # will refuse to build and burning the iteration on a NaN row.
             # (390/520 clears ring 1 for any d1_inner_mm up to its 330 bound.)
             logger.error(f"Repair failed; falling back to the legacy 390/520 layout")
             next_d2, next_d3 = 390.0, 520.0
+            if "d4_inner_mm" in PARAM_NAMES and d4 - next_d3 < MIN_DIAM_SEPARATION_MM:
+                d4 = _grow_ring4()
     if next_n_det1 >= max_crystals_on_ring(d1):
         # Only reachable with a searched ring 1 diameter (at 260 mm the bound holds).
         trimmed = int(max_crystals_on_ring(d1)) - 2
@@ -933,7 +990,7 @@ def get_next_candidate(results_csv: str):
         logger.warning(f"Ring 1 packing infeasible (n_det1={next_n_det1} at d1={d1:.1f} mm); "
                        f"trimming n_det_ring1 to {trimmed}")
         next_n_det1 = max(int(BOUNDS_MIN[2]), trimmed)
-    if not is_ring_packing_ok(next_n_det1, next_n_det2, next_d2, next_d3, d1):
+    if not is_ring_packing_ok(next_n_det1, next_n_det2, next_d2, next_d3, d1, d4):
         # Trim ring 2's crystal count to what actually fits, rounding down to an
         # even number. Better a slightly smaller ring than a geometry crash that
         # costs the whole iteration.

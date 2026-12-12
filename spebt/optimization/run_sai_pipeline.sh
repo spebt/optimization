@@ -108,6 +108,7 @@ write_zero_ji() {
     --ring_thickness_mm "${RING_THICKNESS_MM}" \
     --coll_inner_diam_mm "${COLL_INNER_DIAM}" \
     --d1_inner_mm "${D1_INNER}" \
+    --d4_inner_mm "${D4_INNER}" \
     --force_zero --reason "${reason}"
   # Also write NaN for cnr_mean so the CSV row is complete for MOBO
   python "${CODE_DIR}/optimization/compute_cnr.py" \
@@ -328,7 +329,8 @@ python "${CODE_DIR}/optimization/compute_metrics.py" \
   --d3_inner_mm "${D3_INNER}" \
   --ring_thickness_mm "${RING_THICKNESS_MM}" \
   --coll_inner_diam_mm "${COLL_INNER_DIAM}" \
-  --d1_inner_mm "${D1_INNER}"
+  --d1_inner_mm "${D1_INNER}" \
+  --d4_inner_mm "${D4_INNER}"
 
 # -------------------------------------------------------
 # Step 4: In-loop CNR — forward-project + ML-EM + CNR, append to CSV row

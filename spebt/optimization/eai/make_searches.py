@@ -42,8 +42,14 @@ def main():
     ap.add_argument("--warm", type=int, default=3, choices=range(0, 4))
     ap.add_argument("--fresh", type=int, default=9)
     ap.add_argument("--first_seed", type=int, default=10)
+    ap.add_argument("--seeds", type=int, nargs="+", default=None,
+                    help="LHS seeds of the fresh searches, in place of --first_seed and --fresh (for a test "
+                         "with few starts, where only some seeds pass the spread check)")
     ap.add_argument("--prefix", default="", help="Prepended to every search name")
     ap.add_argument("--n_start", type=int, default=21, help="LHS designs per fresh search")
+    ap.add_argument("--warm_csv", default=None,
+                    help="Evaluated rows copied into every fresh search's results table, so its optimizer "
+                         "starts from them as well as its LHS designs (stage 4: the stage 2 search bests)")
     a = ap.parse_args()
     if not os.environ.get("MOBO_RING2_MAX"):
         sys.exit("ERROR: set MOBO_RING2_MAX (e.g. 960) so fresh designs use the search's box")
@@ -62,8 +68,7 @@ def main():
         lhs.to_csv(os.path.join(path, "results_summary_mobo.csv"), index=False)
         made.append((name, f"21 evaluated rows from {src}"))
 
-    for j in range(a.fresh):
-        seed = a.first_seed + j
+    for seed in a.seeds or [a.first_seed + j for j in range(a.fresh)]:
         name = f"{a.prefix}fresh_s{seed:02d}"
         path = os.path.join(a.root, name)
         os.makedirs(path)
@@ -77,8 +82,15 @@ def main():
                 seeds[p] = v[2]
         seeds[["config"] + PARAMS + list(ma.EXTRA_PARAMS)].to_csv(os.path.join(path, "lhs_pending.csv"),
                                                                   index=False)
+        if a.warm_csv:
+            warm = pd.read_csv(a.warm_csv)
+            missing = [c for c in ["config"] + ma.PARAM_NAMES + ["cnr_sector_mean"] if c not in warm]
+            if missing:
+                sys.exit(f"ERROR: {a.warm_csv} lacks {missing}")
+            warm.to_csv(os.path.join(path, "results_summary_mobo.csv"), index=False)
         made.append((name, f"{a.n_start} LHS designs in {ma.DIM}-D, seed {seed}, "
-                           f"n_det_ring2 <= {seeds.n_det_ring2.max()}"))
+                           f"n_det_ring2 <= {seeds.n_det_ring2.max()}"
+                           + (f", plus the rows of {os.path.basename(a.warm_csv)}" if a.warm_csv else "")))
 
     for name, what in made:
         print(f"{name}: {what}")

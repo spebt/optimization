@@ -730,7 +730,7 @@ def main():
                         help="Inner diameter of detector ring 3 (D2/D3 design variable)")
     # The hardware the Nov 2026 stage 2 search can vary (mobo_agent.EXTRA_PARAMS). Recorded
     # whenever given, so a new results CSV carries them in its header from its first row.
-    for p in ("ring_thickness_mm", "coll_inner_diam_mm", "d1_inner_mm"):
+    for p in ("ring_thickness_mm", "coll_inner_diam_mm", "d1_inner_mm", "d4_inner_mm"):
         parser.add_argument(f"--{p}", type=float, default=None)
     parser.add_argument("--force_zero", action="store_true",
                         help="Write NaN row (for infeasible configs)")
@@ -770,7 +770,7 @@ def main():
         results["d2_inner_mm"] = args.d2_inner_mm
     if args.d3_inner_mm is not None:
         results["d3_inner_mm"] = args.d3_inner_mm
-    for p in ("ring_thickness_mm", "coll_inner_diam_mm", "d1_inner_mm"):
+    for p in ("ring_thickness_mm", "coll_inner_diam_mm", "d1_inner_mm", "d4_inner_mm"):
         if getattr(args, p) is not None:
             results[p] = getattr(args, p)
 
@@ -781,7 +781,12 @@ def main():
     # Writing with mode="a" without alignment produces shifted rows that
     # crash pandas readers downstream.
     df_new = pd.DataFrame([results])
-    if os.path.exists(args.out_csv):
+    if os.path.exists(args.out_csv) and set(df_new.columns) - set(pd.read_csv(args.out_csv, nrows=0).columns):
+        # This row brings a column the CSV lacks (d4_inner_mm since stage 4, or a warm-started
+        # table that holds only what the optimizer reads): rewrite with the union of the
+        # columns, since appending in the old header's order would silently drop them.
+        pd.concat([pd.read_csv(args.out_csv), df_new], ignore_index=True).to_csv(args.out_csv, index=False)
+    elif os.path.exists(args.out_csv):
         existing_cols = pd.read_csv(args.out_csv, nrows=0).columns.tolist()
         for col in existing_cols:
             if col not in df_new.columns:

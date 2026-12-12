@@ -173,7 +173,8 @@ def check_disk_space(where="before iteration"):
 
 EXTRA = mobo_agent.PARAM_NAMES[6:]          # searched hardware (MOBO_EXTRA_PARAMS); empty for 6-D
 # Config-name tags for the searched hardware, so a work directory says what was built.
-EXTRA_TAG = {"ring_thickness_mm": "_t{:.2f}", "coll_inner_diam_mm": "_c{:.1f}", "d1_inner_mm": "_d1_{:.0f}"}
+EXTRA_TAG = {"ring_thickness_mm": "_t{:.2f}", "coll_inner_diam_mm": "_c{:.1f}", "d1_inner_mm": "_d1_{:.0f}",
+             "d4_inner_mm": "_d4_{:.0f}"}
 
 
 def ensure_manifest_header():

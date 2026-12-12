@@ -23,7 +23,7 @@
 #   MAX_ITERS       optimizer iterations per search (default 100)
 #   MOBO_OBJECTIVES, MOBO_CONSTRAINTS, MOBO_RING2_MAX  as in mobo_agent.py
 #                   (defaults: CNR alone, MPXI 1.5-2.5, ring 2 up to 960)
-#   MOBO_EXTRA_PARAMS  stage 2 hardware (mobo_agent.EXTRA_PARAMS); it holds commas,
+#   MOBO_EXTRA_PARAMS  stage 2 hardware (mobo_agent.EXTRA_PARAMS); it and MOBO_BOUNDS (stage 4) hold commas,
 #                   so export it before sbatch --export=ALL,... rather than inside it
 #   CNR_DRAWS, CNR_THREADS  noise draws averaged per design and that step's threads
 #                   (defaults 1 and 2, as before)
@@ -58,7 +58,7 @@ export MOBO_EXECUTOR=local CNR_CACHE_PPDFS=1
 export MOBO_OBJECTIVES=${MOBO_OBJECTIVES:-cnr_sector_mean}
 export MOBO_CONSTRAINTS=${MOBO_CONSTRAINTS:-mpxi_windowed_active_mean:1.5:2.5}
 export MOBO_RING2_MAX=${MOBO_RING2_MAX:-960}
-export MOBO_EXTRA_PARAMS=${MOBO_EXTRA_PARAMS:-} CNR_DRAWS=${CNR_DRAWS:-1} CNR_THREADS=${CNR_THREADS:-2}
+export MOBO_EXTRA_PARAMS=${MOBO_EXTRA_PARAMS:-} MOBO_BOUNDS=${MOBO_BOUNDS:-} CNR_DRAWS=${CNR_DRAWS:-1} CNR_THREADS=${CNR_THREADS:-2}
 export CUDA_VISIBLE_DEVICES="" HDF5_USE_FILE_LOCKING=FALSE MPLBACKEND=Agg
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 source "$SPEBT_VENV/bin/activate"
@@ -83,17 +83,17 @@ SEARCHES=$(find "$SEARCH_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | tr '\n' 
 echo "searches job $JOB on $(hostname) at $(date), code $(cat $CODE/COMMIT)"
 echo "searches: $SEARCHES"
 echo "objectives $MOBO_OBJECTIVES | constraints $MOBO_CONSTRAINTS | ring 2 <= $MOBO_RING2_MAX | $MAX_ITERS iterations"
-echo "extra parameters '${MOBO_EXTRA_PARAMS}' | $CNR_DRAWS noise draw(s) per design, $CNR_THREADS threads"
+echo "extra parameters '${MOBO_EXTRA_PARAMS}' | bounds '${MOBO_BOUNDS}' | $CNR_DRAWS noise draw(s) per design, $CNR_THREADS threads"
 mkdir -p "$P/logs"
 PROV=$P/logs/searches_${JOB}_provenance.txt
 { cat "$CODE/COMMIT"; hostname; lscpu | grep -E "Model name|^CPU\(s\)"; env | grep -E "^MOBO_|^CNR_|^SPEBT"; pip freeze; } > "$PROV"
 
 evaluate_pending() {   # the fresh start's designs, through the same pipeline
-  local S=$1 name diam nap nd1 nd2 d2 d3 thick coll d1 state
+  local S=$1 name diam nap nd1 nd2 d2 d3 thick coll d1 d4 state
   [ -f "$S/lhs_pending.csv" ] || return 0
   mkdir -p "$S/slurm_logs/out" "$S/slurm_logs/err"
-  # thick, coll, d1: stage 2 files list the three EXTRA_PARAMS; older files end at d3
-  while IFS=, read -r name diam nap nd1 nd2 d2 d3 thick coll d1 || [ -n "$name" ]; do
+  # thick, coll, d1(, d4): stage 2 (and 4) files list the EXTRA_PARAMS; older files end at d3
+  while IFS=, read -r name diam nap nd1 nd2 d2 d3 thick coll d1 d4 || [ -n "$name" ]; do
     [ "$name" = config ] && continue
     # The design's state in the results CSV. Read it with pandas: config is not
     # the first column (eai-v1 tested "^name," and so re-ran every design).
@@ -116,7 +116,7 @@ EOF
       *)
         CONFIG_NAME=$name WORK_DIR=$S/$name APERTURE_DIAM=$diam N_APERTURES=$nap \
         N_DET_RING1=$nd1 N_DET_RING2=$nd2 D2_INNER=$d2 D3_INNER=$d3 A_MM=0.2 B_MM=0.2 \
-        RING_THICKNESS_MM=${thick:-2.5} COLL_INNER_DIAM=${coll:-67.5} D1_INNER=${d1:-260.0} \
+        RING_THICKNESS_MM=${thick:-2.5} COLL_INNER_DIAM=${coll:-67.5} D1_INNER=${d1:-260.0} D4_INNER=${d4:-650.0} \
         RESULTS_CSV=$S/results_summary_mobo.csv \
           bash "$CODE/optimization/run_sai_pipeline.sh" \
           > "$S/slurm_logs/out/${name}_local.out" 2> "$S/slurm_logs/err/${name}_local.err" ;;

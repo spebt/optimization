@@ -2535,7 +2535,7 @@ def _opt_dir():
 def _clean_env(**overrides):
     env = dict(os.environ)
     for k in ("MOBO_OBJECTIVES", "MOBO_CONSTRAINTS", "MOBO_RING2_MAX", "MOBO_EXECUTOR",
-              "MOBO_CODE_DIR", "MOBO_RESULTS_DIR", "MOBO_EXTRA_PARAMS"):
+              "MOBO_CODE_DIR", "MOBO_RESULTS_DIR", "MOBO_EXTRA_PARAMS", "MOBO_BOUNDS"):
         env.pop(k, None)
     env.update(overrides)
     return env
@@ -3423,3 +3423,110 @@ class TestCnrDraws:
         assert three.cnr_n_draws.iloc[0] == 3
         assert (work / "three_d2" / "recon_mlem_T8.npz").exists()
         assert np.isfinite(three.cnr_sector_mean_sd.iloc[0])
+
+
+class TestStage4WideBox:
+    """Dec 2026 stage 4: ring 4's diameter as a fourth extra parameter and MOBO_BOUNDS for the
+    widened box. Proposals and starting designs must stay buildable, and a results table that
+    starts from copied rows must keep every column the pipeline adds later."""
+
+    ALL4 = "ring_thickness_mm,coll_inner_diam_mm,d1_inner_mm,d4_inner_mm"
+    WIDE = ("aperture_diam_mm:0.10:1.0,n_apertures:60:480,n_det_ring2:180:1362,d2_inner_mm:182:540,"
+            "d3_inner_mm:385:768,ring_thickness_mm:1.0:4.0,coll_inner_diam_mm:55:120,d1_inner_mm:150:330")
+
+    def _run(self, code, bounds=None, timeout=600, **env):
+        e = _clean_env(MOBO_EXTRA_PARAMS=self.ALL4, MOBO_RING2_MAX="1362", **env)
+        if bounds is not None:
+            e["MOBO_BOUNDS"] = bounds
+        return subprocess.run(
+            [sys.executable, "-c", f"import sys; sys.path.insert(0, {_opt_dir()!r});\n"
+                                   f"import mobo_agent as ma\n{code}"],
+            capture_output=True, text=True, env=e, timeout=timeout, cwd=_opt_dir())
+
+    def test_bounds_override(self):
+        r = self._run("print(ma.DIM, ma.BOUNDS_MIN, ma.BOUNDS_MAX)", self.WIDE)
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.strip() == ("10 [0.1, 60.0, 120.0, 180.0, 182.0, 385.0, 1.0, 55.0, 150.0, 480.0] "
+                                    "[1.0, 480.0, 660.0, 1362.0, 540.0, 768.0, 4.0, 120.0, 330.0, 800.0]")
+
+    @pytest.mark.parametrize("bad", ["scint_radial_mm:1:2", "d1_inner_mm:330:150", "d1_inner_mm:150", "d1_inner_mm:a:b"])
+    def test_bad_bounds_refused(self, bad):
+        r = self._run("pass", bad)
+        assert r.returncode != 0 and "MOBO_BOUNDS" in r.stdout + r.stderr
+
+    def test_ring4_and_collimator_rules(self):
+        code = ("x = [0.25, 211, 372, 960, 410.0, 618.0, 1.9, 85.0, 230.0]\n"
+                "print(ma.is_feasible_full(*x, 650.0), ma.is_feasible_full(*x, 640.0),\n"
+                "      ma.is_feasible_full(*x[:5], 700.0, *x[6:], 760.0),\n"
+                "      ma.is_collimator_clear(120.0, 4.0, 150.0), ma.is_collimator_clear(120.0, 4.0, 145.0))\n")
+        r = self._run(code, self.WIDE)
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.split() == ["True", "False", "True", "True", "False"]
+
+    def test_10d_proposals_are_feasible(self, tmp_path):
+        """CNR rising toward the new edges (bigger collimator, smaller ring 1, ring 3 out), so the
+        acquisition pushes against the rules the repair has to restore."""
+        code = f"""
+import numpy as np, pandas as pd, torch
+import make_lhs6d_seeds as lhs
+rng = np.random.default_rng(4)
+X = [d for d in lhs.to_physical(lhs.sample_lhs(400, rng, ma.DIM)) if ma.is_feasible_full(*d)][:30]
+d = pd.DataFrame(X, columns=ma.PARAM_NAMES)
+d.insert(0, "config", [f"s{{i}}" for i in range(len(d))])
+d["cnr_sector_mean"] = (3 + d.coll_inner_diam_mm / 60 - d.d1_inner_mm / 300 + d.d3_inner_mm / 800
+                        - ((d.aperture_diam_mm - 0.15) / 0.3) ** 2)
+d["mpxi_windowed_active_mean"] = 1.2 + d.n_apertures / 400
+p = {str(tmp_path / "a.csv")!r}
+d.to_csv(p, index=False)
+ok = []
+for s in range(3):
+    torch.manual_seed(s)
+    c = ma.get_next_candidate(p)
+    ok.append(len(c) == 10 and ma.is_feasible_full(*c))
+print(len(X), all(ok))
+"""
+        r = self._run(code, self.WIDE, MOBO_OBJECTIVES="cnr_sector_mean",
+                      MOBO_CONSTRAINTS="mpxi_windowed_active_mean:1.5:2.5")
+        assert r.returncode == 0, r.stderr[-3000:]
+        assert r.stdout.split()[-2:] == ["30", "True"]
+
+    def test_metrics_row_keeps_every_column(self, tmp_path):
+        """A warm-started table holds only what the optimizer reads; the next metrics row (here a
+        failed design's) must widen it, not lose its own columns."""
+        out = tmp_path / "results_summary_mobo.csv"
+        pd.DataFrame([{"config": "warm_0", "aperture_diam_mm": 0.23, "cnr_sector_mean": 4.95,
+                       "mpxi_windowed_active_mean": 1.77, "d4_inner_mm": 650.0}]).to_csv(out, index=False)
+        r = subprocess.run([sys.executable, os.path.join(_opt_dir(), "compute_metrics.py"), "--work_dir",
+                            str(tmp_path), "--out_csv", str(out), "--config_name", "new_0",
+                            "--aperture_diam_mm", "0.2", "--n_apertures", "200", "--d4_inner_mm", "700",
+                            "--force_zero", "--reason", "test"], capture_output=True, text=True, timeout=300)
+        assert r.returncode == 0, r.stderr[-3000:]
+        d = pd.read_csv(out)
+        assert list(d.config) == ["warm_0", "new_0"]
+        assert d.cnr_sector_mean[0] == 4.95 and d.d4_inner_mm.tolist() == [650.0, 700.0]
+        assert {"fwhm_mean", "asci_pct", "n_apertures"} <= set(d.columns)
+
+    def test_make_searches_warm_csv(self, tmp_path):
+        warm = tmp_path / "warm.csv"
+        cols = ["aperture_diam_mm", "n_apertures", "n_det_ring1", "n_det_ring2", "d2_inner_mm", "d3_inner_mm",
+                "ring_thickness_mm", "coll_inner_diam_mm", "d1_inner_mm", "d4_inner_mm"]
+        pd.DataFrame([dict(zip(["config"] + cols + ["cnr_sector_mean"],
+                               ["w0", 0.23, 211, 372, 960, 410.0, 618.0, 1.9, 85.0, 230.0, 650.0, 4.95]))]
+                     ).to_csv(warm, index=False)
+        e = _clean_env(MOBO_EXTRA_PARAMS=self.ALL4, MOBO_RING2_MAX="1362", MOBO_BOUNDS=self.WIDE)
+        r = subprocess.run([sys.executable, os.path.join(_opt_dir(), "eai", "make_searches.py"), "--root",
+                            str(tmp_path / "root"), "--warm", "0", "--fresh", "1", "--first_seed", "201",
+                            "--prefix", "t_", "--warm_csv", str(warm)],
+                           capture_output=True, text=True, timeout=600, env=e, cwd=_opt_dir())
+        assert r.returncode == 0, r.stderr[-3000:]
+        s = tmp_path / "root" / "t_fresh_s201"
+        assert pd.read_csv(s / "results_summary_mobo.csv").equals(pd.read_csv(warm))
+        pend = pd.read_csv(s / "lhs_pending.csv")
+        assert list(pend.columns) == ["config"] + cols and len(pend) == 21
+        assert pend.config.str.startswith("lhs10d_e201_").all()
+        r = subprocess.run([sys.executable, os.path.join(_opt_dir(), "eai", "make_searches.py"), "--root",
+                            str(tmp_path / "test"), "--warm", "0", "--seeds", "903", "905", "--n_start", "6",
+                            "--prefix", "t_"], capture_output=True, text=True, timeout=600, env=e, cwd=_opt_dir())
+        assert r.returncode == 0, r.stderr[-3000:]
+        assert sorted(os.listdir(tmp_path / "test")) == ["t_fresh_s903", "t_fresh_s905"]
+
