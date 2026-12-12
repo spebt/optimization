@@ -32,8 +32,9 @@ def plane_cnr(img, frac, fov_xy=10.0):
 def summary(z):
     t, r = z["x_true"], z[sorted((k for k in z.files if k.startswith("iter_")), key=lambda k: int(k[5:]))[-1]]
     frac = (t - t.min()) / (t.max() - t.min())
-    rod_planes = [k for k in range(t.shape[0]) if frac[k].max() > 0]
-    other = [k for k in range(t.shape[0]) if k not in rod_planes]
+    rod_planes = [k for k in range(t.shape[0]) if frac[k].max() > 0.99 * frac.max()]   # planes fully in the rods
+    edge = [k for k in range(t.shape[0]) if 0 < frac[k].max() <= 0.99 * frac.max()]
+    other = [k for k in range(t.shape[0]) if k not in rod_planes + edge]
     rod2d = frac[rod_planes[0]] > 0.1
     ratio = lambda img: img[..., rod2d].mean() / img[..., ~rod2d].mean()
     return dict(r=r, t=t, frac=frac, rod_planes=rod_planes,
@@ -51,7 +52,8 @@ def main():
     for f in a.files:
         z = np.load(f)
         s = summary(z)
-        label = f"{str(z['data']) if 'data' in z.files else 'dense'} data, " + \
+        label = (f"{str(z['model'])} model, " if 'model' in z.files else "") + f"{float(z['voxel_mm']):g} mm, " + \
+                f"{str(z['data']) if 'data' in z.files else 'dense'} data, " + \
                 ("no noise" if 'no_noise' in z.files and bool(z["no_noise"]) else f"Poisson {float(z['counts']):.3g} counts")
         rows.append((label, s))
         print(f"{os.path.basename(f)}: {label}; device {z['device']}, {np.median(z['times']):.3f} s per iteration, "

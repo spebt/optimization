@@ -5,15 +5,20 @@ One pass over the dense files (all rotations, T8 poses and crystal chunks in --p
   - the sparse model keeps, in each detector row, the entries >= --rel times the row's largest entry
     (stored per chunk as row (int16, within the chunk), column (int32) and value (float32): 10 bytes an entry).
 Then Poisson noise and ML-EM from a uniform start, with the sparse model only, so the data hold the
-penetration the model leaves out.
+penetration the model leaves out. --model dense keeps the full matrix on the GPU instead (when it fits), and
+--model stream keeps it in host memory and copies it to the GPU block by block in every iteration (blockwise,
+for matrices larger than the GPU); --model sparse_stream does the same with the sparse model (0.1 mm voxels).
+The matrix is read once for all runs: one per --counts level and --seed.
 
 Phantom: 3D hot rods sized for 0.2 mm voxels (6 sectors, rod diameters 0.4 to 0.9 mm, gap one diameter),
-rods along z over |z| <= --rod_half_mm, in a uniform warm background over the whole voxel grid; drawn at a
-quarter voxel and averaged. Activity: rods --e_hot, background --e_bg (5:1, as the 2D pipeline), scaled so the
-16 projection sets hold --counts expected counts in all (the 2D pipeline's T_sec units give few counts in 3D,
-where a detector sees a 4 pi solid-angle fraction). Voxel order as arg_ppdf_3d.py: z * n_xy^2 + ix * n_xy + iy.
+rods along z over |z| <= --rod_half_mm, in a uniform warm background over the whole voxel grid; drawn on a
+0.05 mm (or finer) sub-grid and averaged, with the rods' axial overlap of each plane. Activity: rods --e_hot,
+background --e_bg (5:1, as the 2D pipeline), scaled so the 16 projection sets hold --counts expected counts in
+all (the 2D pipeline's T_sec units give few counts in 3D, where a detector sees a 4 pi solid-angle fraction).
+Voxel order as arg_ppdf_3d.py: z * n_xy^2 + ix * n_xy + iy.
 
   python mlem_sparse_3d.py --ppdf_dir DIR --out recon.npz [--iters 150] [--rel 1e-3] [--counts 1e7] [--seed 0]
+  python mlem_sparse_3d.py --ppdf_dir DIR --out 'r_c{counts:.0e}_s{seed}.npz' --counts 1e6 1e7 --seed 0 1
 """
 import argparse
 import glob
@@ -31,8 +36,9 @@ LAYERS = (5, 4, 3, 3, 2, 2)                     # rows of rods per sector: all w
 SHIFT = 1.0                                     # mm, centre to the first rod of each sector
 
 
-def hot_rods_3d(n_xy, n_z, fov_xy, fov_z, rod_half, sub=4):
+def hot_rods_3d(n_xy, n_z, fov_xy, fov_z, rod_half, sub=None):
     """Fraction of each voxel inside a rod: (n_z, n_xy, n_xy), indexed [z, ix, iy]."""
+    sub = sub or max(4, math.ceil(fov_xy / n_xy / 0.05 - 1e-9))   # 4 at 0.2 mm voxels, as before
     h = fov_xy / (n_xy * sub)
     c = (np.arange(n_xy * sub) + 0.5) * h - fov_xy / 2
     x, y = np.meshgrid(c, c, indexing="ij")
@@ -48,8 +54,19 @@ def hot_rods_3d(n_xy, n_z, fov_xy, fov_z, rod_half, sub=4):
                 img |= (x - d * ax - o * px) ** 2 + (y - d * ay - o * py) ** 2 <= r * r
     assert np.hypot(x[img], y[img]).max() <= fov_xy / 2 - 0.3, "rods leave the FOV"
     frac = img.reshape(n_xy, sub, n_xy, sub).mean(axis=(1, 3))
-    zc = (np.arange(n_z) + 0.5) * (fov_z / n_z) - fov_z / 2
-    return np.where(np.abs(zc)[:, None, None] <= rod_half, frac[None], 0.0)
+    dz = fov_z / n_z
+    lo = np.arange(n_z) * dz - fov_z / 2
+    w = np.round(np.clip(np.minimum(lo + dz, rod_half) - np.maximum(lo, -rod_half), 0, None) / dz, 6)
+    return w[:, None, None] * frac[None]
+
+
+def pinned(t):
+    """Page-locked copy for fast copies to the GPU; the plain tensor if the node refuses to lock that much."""
+    try:
+        return t.pin_memory()
+    except RuntimeError as e:
+        print(f"  pin_memory failed ({e}); streaming from pageable memory", flush=True)
+        return t
 
 
 def chunk_files(ppdf_dir):
@@ -71,20 +88,31 @@ def chunk_files(ppdf_dir):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--ppdf_dir", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", required=True, help="may hold {counts} and {seed}; it must when there are several runs")
     ap.add_argument("--iters", type=int, default=150)
-    ap.add_argument("--rel", type=float, default=1e-3, help="keep entries >= rel x row max (0 keeps all nonzero)")
-    ap.add_argument("--counts", type=float, default=1e7, help="expected counts, all projection sets")
+    ap.add_argument("--model", choices=["sparse", "dense", "stream", "sparse_stream"], default="sparse",
+                    help="sparse: entries >= rel x row max, on the GPU; dense: the full matrix on the GPU; "
+                         "stream: the full matrix in host memory, copied to the GPU block by block each iteration; "
+                         "sparse_stream: the sparse model in host memory, copied the same way")
+    ap.add_argument("--rel", type=float, default=1e-3, help="sparse model: keep entries >= rel x row max (0: all nonzero)")
+    ap.add_argument("--counts", type=float, nargs="+", default=[1e7], help="expected counts, all projection sets")
     ap.add_argument("--e_hot", type=float, default=10.0)
     ap.add_argument("--e_bg", type=float, default=2.0)
     ap.add_argument("--rod_half_mm", type=float, default=2.0)
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, nargs="+", default=[0])
     ap.add_argument("--data", choices=["dense", "sparse"], default="dense",
                     help="project the phantom with the full dense matrix (default) or the sparse model itself")
     ap.add_argument("--no_noise", action="store_true", help="reconstruct the expected counts, without Poisson noise")
+    ap.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     ap.add_argument("--save_every", type=int, default=50)
     a = ap.parse_args()
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    sparse = a.model.startswith("sparse")
+    if not sparse and a.data == "sparse":
+        ap.error("--data sparse needs --model sparse")
+    runs = [(c, s) for c in a.counts for s in (a.seed[:1] if a.no_noise else a.seed)]
+    if len({a.out.format(counts=c, seed=s) for c, s in runs}) < len(runs):
+        ap.error(f"{len(runs)} runs need {{counts}} and/or {{seed}} in --out")
+    dev = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device)
     files, combos = chunk_files(a.ppdf_dir)
     with h5py.File(files[0], "r") as h:
         n_xy, n_z, fov_xy, fov_z = (h.attrs[k] for k in ("n_xy", "n_z", "fov_xy_mm", "fov_z_mm"))
@@ -95,69 +123,92 @@ def main():
     print(f"{len(files)} chunk files, {len(combos)} projection sets, {n_xy}x{n_xy}x{n_z} voxels of {voxel} mm, "
           f"device {dev}", flush=True)
 
-    # ---- one pass over the dense matrix: noise-free data and the sparse model
+    # ---- one pass over the dense matrix: noise-free data, the model and the sensitivity image
     t0 = time.time()
     chunks, y_true, nnz, kept, total, n_rows = [], [], 0, 0.0, 0.0, 0
+    sens = torch.zeros(n_vox, device=dev)
     for k, f in enumerate(files):
         with h5py.File(f, "r") as h:
             assert int(h.attrs["n_xy"]) == n_xy and int(h.attrs["n_z"]) == n_z
-            d = torch.from_numpy(h["ppdfs"][:]).to(dev)
+            host = torch.from_numpy(h["ppdfs"][:])
+        d = host.to(dev)
         assert d.shape[1] == n_vox
-        keep = (d > 0) & (d >= a.rel * d.amax(dim=1, keepdim=True))
-        y_true.append(d @ x_true if a.data == "dense" else (d * keep) @ x_true)
-        r, c = keep.nonzero(as_tuple=True)
-        v = d[r, c]
-        assert d.shape[0] < 2 ** 15
-        chunks.append((r.short(), c.int(), v, d.shape[0]))
-        nnz += v.numel()
-        kept += float(v.double().sum())
         total += float(d.double().sum())
         n_rows += d.shape[0]
-        del d, keep
+        if sparse:
+            keep = (d > 0) & (d >= a.rel * d.amax(dim=1, keepdim=True))
+            y_true.append(d @ x_true if a.data == "dense" else (d * keep) @ x_true)
+            r, c = keep.nonzero(as_tuple=True)
+            v = d[r, c]
+            assert d.shape[0] < 2 ** 15
+            sens.index_add_(0, c.int(), v)
+            trip = (r.short(), c.int(), v)
+            if a.model == "sparse_stream":
+                trip = tuple(pinned(t.cpu()) if dev.type == "cuda" else t for t in trip)
+            chunks.append((*trip, d.shape[0]))
+            nnz += v.numel()
+            kept += float(v.double().sum())
+            del keep
+        else:
+            y_true.append(d @ x_true)
+            sens += d.sum(dim=0)
+            chunks.append(d if a.model == "dense" else (pinned(host) if dev.type == "cuda" else host))
+            nnz += d.numel()
+            kept = total
+        del d, host
         if (k + 1) % 10 == 0 or k + 1 == len(files):
             print(f"  read {k + 1}/{len(files)} files, {time.time() - t0:.0f} s, nnz {nnz:,}", flush=True)
     t_load = time.time() - t0
-    scale = a.counts / float(sum(float(y.sum()) for y in y_true))
-    x_true *= scale
-    y_true = [y * scale for y in y_true]
-    gen = torch.Generator(device=dev).manual_seed(a.seed)
-    ys = y_true if a.no_noise else [torch.poisson(y, generator=gen) for y in y_true]
-    counts = float(sum(float(y.sum()) for y in ys))
-    print(f"sparse model: {nnz:,} of {n_rows * n_vox:,} entries ({nnz / (n_rows * n_vox):.2%}), "
-          f"{kept / total:.2%} of the matrix sum, {nnz * 10 / 1e9:.1f} GB; data ({a.data} matrix, {'no noise' if a.no_noise else 'Poisson'}) {counts:,.0f} counts", flush=True)
-
-    # ---- ML-EM with the sparse model
-    sens = torch.zeros(n_vox, device=dev)
-    for r, c, v, n in chunks:
-        sens.index_add_(0, c, v)
     sens = sens.clamp(min=1e-12)
-    x = torch.ones(n_vox, device=dev)
-    diffs, times, snaps = [], [], {}
-    for it in range(1, a.iters + 1):
-        if dev.type == "cuda":
-            torch.cuda.synchronize()
-        t = time.time()
-        bp = torch.zeros(n_vox, device=dev)
-        for (r, c, v, n), y in zip(chunks, ys):
-            r = r.int()
-            p = torch.zeros(n, device=dev).index_add_(0, r, v * x[c]).clamp(min=1e-12)
-            bp.index_add_(0, c, v * (y / p)[r])
-        x_new = x * bp / sens
-        diffs.append(float((x_new - x).norm() / x.norm()))
-        x = x_new
-        if dev.type == "cuda":
-            torch.cuda.synchronize()
-        times.append(time.time() - t)
-        if it % a.save_every == 0 or it == a.iters:
-            snaps[f"iter_{it}"] = x.view(int(n_z), int(n_xy), int(n_xy)).cpu().numpy()
-            print(f"  iteration {it}: change {diffs[-1]:.2e}, {np.median(times):.3f} s per iteration", flush=True)
-    np.savez_compressed(a.out, x_true=x_true.view(int(n_z), int(n_xy), int(n_xy)).cpu().numpy(), diffs=np.array(diffs),
-                        times=np.array(times), nnz=nnz, n_rows=n_rows, n_vox=n_vox, kept_sum_fraction=kept / total,
-                        counts=counts, rel=a.rel, activity_scale=scale, seed=a.seed, voxel_mm=voxel, load_s=t_load,
-                        device=str(torch.cuda.get_device_name() if dev.type == "cuda" else dev),
-                        data=a.data, no_noise=a.no_noise, sens=sens.view(int(n_z), int(n_xy), int(n_xy)).cpu().numpy(),
-                        gpu_peak_gb=(torch.cuda.max_memory_allocated() / 1e9 if dev.type == "cuda" else 0.0), **snaps)
-    print(f"saved {a.out}; load {t_load:.0f} s, ML-EM {sum(times):.1f} s", flush=True)
+    model_gb = nnz * (10 if sparse else 4) / 1e9
+    base = float(sum(float(y.sum()) for y in y_true))
+    print(f"{a.model} model: {nnz:,} of {n_rows * n_vox:,} entries ({nnz / (n_rows * n_vox):.2%}), "
+          f"{kept / total:.2%} of the matrix sum, {model_gb:.1f} GB{' in host memory' if 'stream' in a.model else ''}; "
+          f"data from the {a.data} matrix; {len(runs)} run(s)", flush=True)
+
+    # ---- ML-EM, one run per (counts, seed)
+    for counts_target, seed in runs:
+        scale = counts_target / base
+        gen = torch.Generator(device=dev).manual_seed(seed)
+        ys = [y * scale for y in y_true]
+        if not a.no_noise:
+            ys = [torch.poisson(y, generator=gen) for y in ys]
+        counts = float(sum(float(y.sum()) for y in ys))
+        x = torch.ones(n_vox, device=dev)
+        diffs, times, snaps = [], [], {}
+        for it in range(1, a.iters + 1):
+            if dev.type == "cuda":
+                torch.cuda.synchronize()
+            t = time.time()
+            bp = torch.zeros(n_vox, device=dev)
+            for ch, y in zip(chunks, ys):
+                if sparse:
+                    r, c, v = (t.to(dev, non_blocking=True) for t in ch[:3])   # no copy for the sparse model
+                    n, r = ch[3], r.int()
+                    p = torch.zeros(n, device=dev).index_add_(0, r, v * x[c]).clamp(min=1e-12)
+                    bp.index_add_(0, c, v * (y / p)[r])
+                else:
+                    d = ch.to(dev, non_blocking=True)        # no copy for the dense model
+                    bp += (y / (d @ x).clamp(min=1e-12)) @ d
+            x_new = x * bp / sens
+            diffs.append(float((x_new - x).norm() / x.norm()))
+            x = x_new
+            if dev.type == "cuda":
+                torch.cuda.synchronize()
+            times.append(time.time() - t)
+            if it % a.save_every == 0 or it == a.iters:
+                snaps[f"iter_{it}"] = x.view(int(n_z), int(n_xy), int(n_xy)).cpu().numpy()
+                print(f"  counts {counts:,.0f} seed {seed} iteration {it}: change {diffs[-1]:.2e}, "
+                      f"{np.median(times):.3f} s per iteration", flush=True)
+        out = a.out.format(counts=counts_target, seed=seed)
+        np.savez_compressed(out, x_true=(x_true * scale).view(int(n_z), int(n_xy), int(n_xy)).cpu().numpy(),
+                            diffs=np.array(diffs), times=np.array(times), nnz=nnz, n_rows=n_rows, n_vox=n_vox,
+                            kept_sum_fraction=kept / total, counts=counts, counts_target=counts_target, rel=a.rel,
+                            model=a.model, model_gb=model_gb, activity_scale=scale, seed=seed, voxel_mm=voxel,
+                            load_s=t_load, device=str(torch.cuda.get_device_name() if dev.type == "cuda" else dev),
+                            data=a.data, no_noise=a.no_noise, sens=sens.view(int(n_z), int(n_xy), int(n_xy)).cpu().numpy(),
+                            gpu_peak_gb=(torch.cuda.max_memory_allocated() / 1e9 if dev.type == "cuda" else 0.0), **snaps)
+        print(f"saved {out}; load {t_load:.0f} s, ML-EM {sum(times):.1f} s", flush=True)
 
 
 if __name__ == "__main__":

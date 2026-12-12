@@ -24,7 +24,7 @@ f=$(printf "%s/position_%03d_ppdfs3d_t8_%02d_v%s_c%d-%d.hdf5" "$OUT" $layout $po
 if [ -f "$f" ]; then echo "exists: $f"; exit 0; fi
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK MKL_NUM_THREADS=$SLURM_CPUS_PER_TASK
 echo "task $t: layout $layout pose $pose crystals $start:$stop on $(hostname)"
-cd "$D/code/pymatcal"
+cd "${CODE:-$D/code}/pymatcal"
 SECONDS=0
 "$PY" arg_ppdf_3d.py $layout --layout_file "$LAYOUT_FILE" --output_dir "$OUT" --pose_idx $pose \
     --voxel_mm "$VOXEL" --crystals $start:$stop
