@@ -22,7 +22,7 @@ S4=$(squeue -u "$USER" -h -o "%i %j" | awk '$2 ~ /^s4_s2/ {print $1}' | sort -u 
 SC=mobo_0094_ap0.2326_nap211_nd1_372_nd2_960_d2_410_d3_618_t1.93_c85.0_d1_230
 export SC
 a=$(sbatch $O --job-name=s4e_Sbuild --cpus-per-task=32 --mem=64G --time=04:00:00 --output="$R/logs/Sbuild_%j.out" \
-    --wrap 'source $SPEBT_VENV/bin/activate && CNR_CACHE_PPDFS=1 CNR_DRAWS=2 CNR_THREADS=16 CONFIG_NAME=$SC WORK_DIR=$R/S/$SC \
+    --wrap 'CNR_CACHE_PPDFS=1 CNR_DRAWS=2 CNR_THREADS=16 CONFIG_NAME=$SC WORK_DIR=$R/S/$SC \
       APERTURE_DIAM=0.232573940772234 N_APERTURES=211 N_DET_RING1=372 N_DET_RING2=960 D2_INNER=410.1586783018397 \
       D3_INNER=618.0 A_MM=0.2 B_MM=0.2 RING_THICKNESS_MM=1.9343588103799367 COLL_INNER_DIAM=85.0 D1_INNER=230.0 \
       D4_INNER=650.0 RESULTS_CSV=$R/S/results.csv bash $CODE_DIR/optimization/run_sai_pipeline.sh')
