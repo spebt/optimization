@@ -139,13 +139,14 @@ def report(a):
     sfile = os.path.join(a.run, "S", "results.csv")
     s_ccr = held[held.name.str.startswith("S__") & held.seed.isin(HELD)].drop_duplicates("seed").set_index("seed")[CNR]
     if len(s_ccr) == len(HELD):
-        diff = s_ccr - eai.loc[s_ccr.index]
-        p(f"\nCheck, S rebuilt on CCR: held-out {s_ccr.mean():.4f} vs Empire AI {eai.mean():.4f}; per seed "
-          f"max |CCR - Empire AI| {diff.abs().max():.2e}")
-        pd_ = h.loc[s_ccr.index] - s_ccr
-        tq = stats.t.ppf(0.975, len(pd_) - 1) * pd_.std() / np.sqrt(len(pd_))
-        p(f"  headline minus S on the same CCR seeds (paired, descriptive): {pd_.mean():+.4f} "
-          f"({pd_.mean() - tq:+.4f} to {pd_.mean() + tq:+.4f})")
+        # CCR (x86) and Empire AI (ARM) draw different noise for the same seed (per-seed CNR differs by up to
+        # 0.17, 14 Dec 2026), so S is compared across clusters as two samples, never seed by seed
+        d0, lo0, hi0 = welch(s_ccr.values, eai.loc[list(HELD)].values)
+        p(f"\nCheck, S rebuilt on CCR: held-out {s_ccr.mean():.4f} vs Empire AI {eai.mean():.4f}: {d0:+.4f} "
+          f"(Welch 95% {lo0:+.4f} to {hi0:+.4f}); the clusters draw different noise per seed, so all "
+          f"comparisons are Welch")
+        d1, lo1, hi1 = welch(h.values, s_ccr.values)
+        p(f"  headline vs S, both on CCR (secondary): {d1:+.4f} (Welch 95% {lo1:+.4f} to {hi1:+.4f})")
     if os.path.exists(sfile):
         r = pd.read_csv(sfile).iloc[-1]
         p(f"  S in-loop on CCR: CNR {r[CNR]:.6f} (stage 2: 5.100880), MPXI {r[MPXI]:.7f} (stage 2: 1.7733598)")

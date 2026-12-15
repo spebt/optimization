@@ -58,4 +58,7 @@ def test_candidates_decide_and_held_out_guard(searches):
     pd.DataFrame(dict(name=head, seed=range(40, 80), cnr_sector_mean=5.2 + rng.normal(0, 0.1, 40))
                  ).to_csv(os.path.join(R, "held", "headline.csv"), index=False)
     r = run(EVAL, "report", "--run", R)
-    assert "BETTER than S" in r.stdout and head in open(os.path.join(R, "report.txt")).read()
+    pd.DataFrame(dict(name="S__x", seed=range(40, 80), cnr_sector_mean=4.93 + rng.normal(0, 0.1, 40))
+                 ).to_csv(os.path.join(R, "held", "S.csv"), index=False)
+    r = run(EVAL, "report", "--run", R)
+    assert "BETTER than S" in r.stdout and "both on CCR" in r.stdout and head in open(os.path.join(R, "report.txt")).read()
